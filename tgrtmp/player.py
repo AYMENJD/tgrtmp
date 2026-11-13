@@ -7,7 +7,12 @@ import weakref
 from urllib.parse import urlsplit
 
 from ._core import CollectorSink, Publisher, Source, connect
-from .client import _connected_message, ZERO_MEDIA, _tail_moov
+from .client import (
+    ZERO_MEDIA,
+    _connected_message,
+    _tail_moov,
+    _versions_message,
+)
 
 __all__ = ["Player", "publish"]
 
@@ -298,6 +303,7 @@ class Player:
         self._pending = b""
 
         self._thread = threading.Thread(target=self._run, daemon=True)
+        self.log(_versions_message())
         self._thread.start()
 
         weakref.finalize(self, _stop_at_exit, weakref.ref(self))

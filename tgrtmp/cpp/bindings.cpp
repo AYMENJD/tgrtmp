@@ -6,6 +6,7 @@
 #include <nanobind/stl/unique_ptr.h>
 #include <nanobind/stl/vector.h>
 
+#include <openssl/crypto.h>
 #include <memory>
 #include <thread>
 
@@ -194,6 +195,10 @@ PyType_Slot chunk_parser_slots[] = {{Py_tp_traverse, (void *)chunk_parser_tp_tra
 
 NB_MODULE(_core, m) {
     m.doc() = "High-performance RTMP(S) publishing core for Telegram livestreams.";
+
+    m.def(
+        "openssl_version", [] { return OpenSSL_version(OPENSSL_VERSION); },
+        "The version of the OpenSSL library the core is linked against.");
 
     m.def(
         "amf0_encode",

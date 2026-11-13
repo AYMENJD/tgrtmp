@@ -2,9 +2,10 @@ import os
 import time
 from urllib.parse import urlsplit
 
-from ._core import CollectorSink, connect
+from ._core import CollectorSink, connect, openssl_version
 from ._core import Publisher as _Publisher
 from ._core import Source as _Source
+from ._version import __version__
 
 # A source that ends without producing one frame is broken, and no control
 # path should spin or sit silently on it.
@@ -191,6 +192,10 @@ def _connected_message(url, remote, elapsed_ms):
     return f"Connected to {host}{address} in {elapsed_ms:.0f}ms"
 
 
+def _versions_message():
+    return f"tgrtmp {__version__} ({openssl_version()})"
+
+
 class SourceError(RuntimeError):
     """The published source is broken (bad container, unsupported codec):
     reconnecting cannot help, so :func:`stream` propagates it."""
@@ -297,6 +302,8 @@ def stream(
 
     delay = reconnect_delay
     log = log or (lambda message: None)
+
+    log(_versions_message())
 
     try:
         while stop is None or not stop():
