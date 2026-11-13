@@ -475,7 +475,13 @@ class Player:
         with self._window_cond:
             self._window_cond.notify_all()
 
-        self._thread.join(timeout=30)
+        # The callbacks run on the worker thread itself, so stop() may be
+        # called from there (an on_media_end that stops the player): joining
+        # the current thread raises, and the worker exits on its own the
+        # moment it sees the flag. Everything after the join is safe from
+        # either thread.
+        if self._thread is not threading.current_thread():
+            self._thread.join(timeout=30)
 
         self._pub.stop()
 

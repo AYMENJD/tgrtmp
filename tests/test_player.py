@@ -423,6 +423,25 @@ def test_media_switch_keeps_one_connection(factory, sample2, sample10):
     player.stop()
 
 
+def test_on_media_end_can_stop_the_player(factory, sample2):
+    """A callback that stops the player when the source ends (the natural
+    relay reaction: end of media means reopen the source) runs on the
+    worker thread itself, and must end the player cleanly: no callback
+    error, no sends afterwards, the worker joins."""
+    messages = []
+    player, server = factory(
+        sample2, on_media_end=lambda p: p.stop(), log=messages.append
+    )
+
+    assert wait_for(lambda: player.stopped, 30), "on_media_end never stopped the player"
+    assert not any("callback failed" in message for message in messages), messages
+    assert not player._thread.is_alive(), "the worker never joined"
+
+    sent = len(server.media)
+    time.sleep(2)
+    assert len(server.media) == sent, "the player kept sending after stop"
+
+
 def test_play_next_after_the_player_ended_raises(factory, sample2):
     player, _ = factory(sample2)
     player.stop()
