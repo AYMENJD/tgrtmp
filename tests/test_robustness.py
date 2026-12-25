@@ -7,6 +7,7 @@ import os
 import socket
 import struct
 import subprocess
+import sys
 import threading
 import time
 import weakref
@@ -358,3 +359,23 @@ def test_a_422_picture_keeps_its_height(tmp_path):
         capture_output=True,
     )
     assert core.avcc_describe(path.read_bytes())["height"] == 1080
+
+
+def test_players_can_share_their_input():
+    """The core counted references to its input without holding the GIL: two
+    threads feeding the same bytes lost count, freeing them early or never."""
+    data = bytes(range(100))
+    before = sys.getrefcount(data)
+
+    def feed():
+        publisher = core.Publisher()
+        for _ in range(100_000):
+            publisher.feed_audio(0, data, data)
+        publisher.stop()
+
+    threads = [threading.Thread(target=feed) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sys.getrefcount(data) == before
