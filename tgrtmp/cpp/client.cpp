@@ -9,6 +9,7 @@
 #include <openssl/err.h>
 #include <openssl/rand.h>
 #include <openssl/ssl.h>
+#include <openssl/x509v3.h>
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -417,6 +418,13 @@ std::shared_ptr<Client> Client::publish(std::string_view url, std::string_view k
         SSL_set_fd(ssl, client->fd_);
         SSL_set_tlsext_host_name(ssl, client->host_.c_str());
         SSL_set_verify(ssl, options.verify_tls ? SSL_VERIFY_PEER : SSL_VERIFY_NONE, nullptr);
+        // A trusted certificate is not enough, anyone can get one: it has to
+        // be the one of this server, which is about to receive the stream key.
+        if (options.verify_tls &&
+            X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), client->host_.c_str()) != 1 &&
+            SSL_set1_host(ssl, client->host_.c_str()) != 1) {
+            throw std::runtime_error("Could not set up the verification of the RTMP server");
+        }
         // Lets a send report the progress it made on a slow connection; the
         // records are cut the same way.
         SSL_set_mode(ssl, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
@@ -490,6 +498,12 @@ void Client::tls_connect_(Clock::time_point deadline) {
             if (left > 0 && wait_socket(fd_, error == SSL_ERROR_WANT_READ, left))
                 continue;
             throw std::runtime_error("Timed out in the TLS handshake with the RTMP server");
+        }
+        const long verdict = SSL_get_verify_result(ssl);
+        if (verdict != X509_V_OK) {
+            throw std::runtime_error(
+                std::string("The certificate of the RTMP server could not be verified: ") +
+                X509_verify_cert_error_string(verdict));
         }
         char buffer[256];
         ERR_error_string_n(ERR_get_error(), buffer, sizeof(buffer));
