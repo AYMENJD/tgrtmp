@@ -513,9 +513,10 @@ void MkvDemuxer::parse_block(std::string_view block, bool simple, const DemuxSin
         count = static_cast<unsigned char>(payload[0]) + 1;
         payload = payload.substr(1);
     }
-    int64_t base_ns =
-        (have_cluster_ticks_ ? cluster_ticks_ * static_cast<int64_t>(timestamp_scale_) : 0) +
-        timecode * static_cast<int64_t>(timestamp_scale_);
+    // Unsigned: a corrupt clock may exceed the range, which only wraps then.
+    const uint64_t ticks = (have_cluster_ticks_ ? static_cast<uint64_t>(cluster_ticks_) : 0) +
+                           static_cast<uint64_t>(static_cast<int64_t>(timecode));
+    const int64_t base_ns = static_cast<int64_t>(ticks * timestamp_scale_);
 
     if (lacing == 0) {
         emit_frame(*track, payload, base_ns, keyframe, 0, sink);

@@ -169,10 +169,12 @@ class Publisher : public FrameSink {
     void queue_metadata(std::string metadata);
     // Queues a frame, waking the sender if it is the next one it waits for.
     void enqueue(std::deque<Frame> &queue, Frame &&frame);
+    static size_t cost(const Frame &frame) { return sizeof(Frame) + frame.body.size(); }
     int64_t steady_ms() const;
     void reset_timeline();
     void clear_queues();
-    // Blocks the feeder while the pacer runs ahead of the wall clock.
+    // Blocks the feeder while the pacer runs ahead of the wall clock, or too
+    // much is queued.
     void throttle_locked(std::unique_lock<std::mutex> &lock);
     // Surfaces a condition the server will not accept; counts it. The
     // logger runs at flush_warnings(), outside any publisher lock, so a
@@ -216,6 +218,7 @@ class Publisher : public FrameSink {
     // The paced send queues, drained by the sender thread (FIFO; the due
     // times of each queue are monotonic within a timeline).
     std::deque<Frame> audio_queue_, video_queue_;
+    size_t queued_bytes_ = 0; // Memory both hold.
     // The onMetaData waiting for the sender: it goes ahead of every queued
     // frame, and no discontinuity drops it.
     std::deque<std::string> metadata_queue_;

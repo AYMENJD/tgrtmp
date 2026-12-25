@@ -28,7 +28,7 @@ struct BitReader {
     int ue() { // Unsigned Exp-Golomb.
         int zeros = 0;
         while (u(1) == 0) {
-            if (++zeros > 31)
+            if (++zeros > 30)
                 fail("invalid Exp-Golomb code");
         }
         return (1 << zeros) - 1 + (zeros == 0 ? 0 : u(zeros));
@@ -163,20 +163,22 @@ bool sps_dimensions(std::string_view sps, int &width, int &height) {
         (void)r.u(1);     // direct_8x8_inference_flag.
         int crop = r.u(1);
 
-        int w = (width_mbs + 1) * 16;
-        int h = (2 - frame_mbs_only) * (height_map + 1) * 16;
+        int64_t w = (int64_t(width_mbs) + 1) * 16;
+        int64_t h = (2 - frame_mbs_only) * (int64_t(height_map) + 1) * 16;
         if (crop) {
-            int crop_left = r.ue();
-            int crop_right = r.ue();
-            int crop_top = r.ue();
-            int crop_bottom = r.ue();
+            int64_t crop_left = r.ue();
+            int64_t crop_right = r.ue();
+            int64_t crop_top = r.ue();
+            int64_t crop_bottom = r.ue();
             int sw = sub_width_c(chroma_format_idc);
             int sh = sub_height_c(chroma_format_idc);
             w -= (crop_left + crop_right) * sw;
             h -= (crop_top + crop_bottom) * sh * (2 - frame_mbs_only);
         }
-        width = w;
-        height = h;
+        if (w <= 0 || h <= 0 || w > 0xFFFF || h > 0xFFFF)
+            return false; // Corrupt.
+        width = static_cast<int>(w);
+        height = static_cast<int>(h);
         return true;
     } catch (const std::exception &) {
         return false;

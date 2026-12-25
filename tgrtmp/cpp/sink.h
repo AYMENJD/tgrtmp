@@ -11,6 +11,10 @@
 
 namespace tgrtmp {
 
+// The largest frame taken from a source. An RTMP message holds 16 MB; no
+// frame a livestream carries comes near this, only damaged or hostile input.
+constexpr size_t MAX_FRAME = 8 * 1024 * 1024;
+
 class FrameSink {
   public:
     virtual ~FrameSink() = default;

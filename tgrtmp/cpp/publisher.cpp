@@ -14,6 +14,10 @@ namespace {
 // Telegram's server drops a publisher that stays silent for 10 seconds.
 constexpr int64_t MAX_SILENCE_MS = 8000;
 
+// The look-ahead bounds the queues by time, which frames that all carry the
+// same timestamp never use up: this bounds their memory as well.
+constexpr size_t MAX_QUEUED = 64 * 1024 * 1024;
+
 } // namespace
 
 Publisher::Publisher(Options options) : options_(options) {
@@ -145,6 +149,7 @@ void Publisher::clear_queues() {
     frames_dropped_.fetch_add(audio_queue_.size() + video_queue_.size(), std::memory_order_relaxed);
     audio_queue_.clear();
     video_queue_.clear();
+    queued_bytes_ = 0;
 }
 
 void Publisher::attach(std::shared_ptr<Client> client) {
@@ -289,6 +294,7 @@ void Publisher::queue_metadata(std::string metadata) {
 
 void Publisher::enqueue(std::deque<Frame> &queue, Frame &&frame) {
     const bool next = queue.empty();
+    queued_bytes_ += cost(frame);
     queue.push_back(std::move(frame));
     if (next)
         sender_cv_.notify_all();
@@ -302,6 +308,10 @@ void Publisher::feed_audio(int64_t pts_ms, std::string_view asc, std::string_vie
     {
         std::unique_lock<std::mutex> lock(mutex_);
         if (client_ == nullptr || client_->is_closed() || stopping_) {
+            frames_dropped_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        if (raw.size() > MAX_FRAME || asc.size() > MAX_FRAME) {
             frames_dropped_.fetch_add(1, std::memory_order_relaxed);
             return;
         }
@@ -382,6 +392,12 @@ void Publisher::feed_video(int64_t dts_ms, int64_t pts_ms, std::string_view anne
     {
         std::unique_lock<std::mutex> lock(mutex_);
         if (client_ == nullptr || client_->is_closed() || stopping_) {
+            frames_dropped_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        if (annexb.size() > MAX_FRAME || avcc_config.size() > MAX_FRAME) {
+            // What follows refers to it: video resumes at a keyframe.
+            sent_keyframe_ = false;
             frames_dropped_.fetch_add(1, std::memory_order_relaxed);
             return;
         }
@@ -490,6 +506,10 @@ void Publisher::throttle_locked(std::unique_lock<std::mutex> &lock) {
             if (!queue->empty())
                 ahead = std::max(ahead, queue->back().due - now);
         }
+        if (queued_bytes_ > MAX_QUEUED) {
+            feed_cv_.wait_for(lock, std::chrono::milliseconds(10));
+            continue;
+        }
         if (ahead <= limit)
             return;
         // Once full, a quarter has to drain first: refilling in bursts spares
@@ -527,6 +547,7 @@ void Publisher::run_sender() {
             }
             frame = std::move(queue.front());
             queue.pop_front();
+            queued_bytes_ -= cost(frame);
             // The stream timestamps must never go backwards or repeat; a
             // decoder drops the track otherwise (the reference clamps its
             // video dts for the same reason). Clamp per track.

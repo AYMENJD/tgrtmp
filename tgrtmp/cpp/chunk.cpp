@@ -1,6 +1,7 @@
 #include "chunk.h"
 
 #include <cstring>
+#include <stdexcept>
 
 namespace tgrtmp {
 
@@ -42,6 +43,13 @@ uint32_t read_le32(const unsigned char *p) {
            (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
 }
 
+// The length field has 24 bits: a longer message would be cut in it, and the
+// server would read the rest of the frame as chunk headers.
+void check_length(size_t length) {
+    if (length > 0xFFFFFF)
+        throw std::runtime_error("An RTMP message can not exceed 16 MB");
+}
+
 } // namespace
 
 void ChunkWriter::write_message(std::string &out, uint32_t chunk_stream, uint8_t type_id,
@@ -49,6 +57,7 @@ void ChunkWriter::write_message(std::string &out, uint32_t chunk_stream, uint8_t
                                 std::string_view payload) const {
     const bool extended = timestamp_ms >= 0xFFFFFF;
     const size_t length = payload.size();
+    check_length(length);
 
     // Type-0 chunk header (RTMP spec §5.3.1.1); chunk stream ids >= 64 use
     // the basic-header escape values 0/1 in the low bits.
@@ -108,6 +117,7 @@ void ChunkWriter::write_avc_frame(std::string &out, uint32_t chunk_stream,
         if (!nalu.empty())
             payload += 4 + nalu.size();
     });
+    check_length(payload);
 
     const bool extended = timestamp_ms >= 0xFFFFFF;
     const size_t chunks = payload / out_chunk_size_ + 1;

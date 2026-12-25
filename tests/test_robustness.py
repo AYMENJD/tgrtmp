@@ -379,3 +379,217 @@ def test_players_can_share_their_input():
     for thread in threads:
         thread.join()
     assert sys.getrefcount(data) == before
+
+
+# ---- Hostile input: a few bytes must not cost gigabytes
+
+
+def full(kind, body):
+    return box(kind, b"\0\0\0\0" + body)
+
+
+def aac_moov(table=b"", extra=b""):
+    esds = (
+        b"\x03\x19\0\0\0\x04\x11\x40\x15" + b"\0" * 11 + b"\x05\x02\x11\x90\x06\x01\x02"
+    )
+    entry = (
+        b"\0" * 7 + b"\1" + b"\0" * 8 + struct.pack(">HHHHI", 2, 16, 0, 0, 48000 << 16)
+    )
+    stsd = full(
+        b"stsd", struct.pack(">I", 1) + box(b"mp4a", entry + full(b"esds", esds))
+    )
+    media = (
+        full(b"mdhd", b"\0" * 8 + struct.pack(">II", 48000, 0) + b"\0" * 4)
+        + full(b"hdlr", b"\0" * 4 + b"soun" + b"\0" * 13)
+        + box(b"minf", box(b"stbl", stsd + table))
+    )
+    head = full(b"tkhd", b"\0" * 8 + struct.pack(">I", 1) + b"\0" * 68)
+    trak = box(b"trak", head + box(b"mdia", media))
+    return box(b"ftyp", b"isom\0\0\0\0") + box(b"moov", trak + extra)
+
+
+FRAGMENTED = aac_moov(
+    extra=box(b"mvex", full(b"trex", struct.pack(">IIIII", 1, 1, 1024, 4, 0)))
+)
+
+
+def moof(count, size):
+    """A fragment of `count` samples that take no bytes of their own in it."""
+    tfhd = box(b"tfhd", struct.pack(">IIII", 0x020018, 1, 1024, size))
+    # tfhd 24, trun 20, traf 8 and moof 8 bytes, then the header of the mdat.
+    trun = box(b"trun", struct.pack(">III", 1, count, 24 + 20 + 16 + 8))
+    return box(b"moof", box(b"traf", tfhd + trun))
+
+
+def growth_of(feed):
+    gc.collect()
+    before = resident_mb()
+    feed()
+    return resident_mb() - before
+
+
+def test_an_mp4_box_nothing_needs_is_not_buffered():
+    sink = core.CollectorSink()
+    source = core.Source(sink)
+    source.feed(FRAGMENTED + moof(1, 4) + box(b"mdat", b"AAAA"))
+    length = 200 * 2**20
+
+    def feed():
+        source.feed(struct.pack(">I", length + 8) + b"free")
+        for _ in range(200):
+            source.feed(bytes(2**20))
+
+    assert growth_of(feed) < 30
+    source.feed(moof(2, 4) + box(b"mdat", b"BBBBCCCC"))
+    assert [frame["data"] for frame in sink.frames] == [b"AAAA", b"BBBB", b"CCCC"]
+
+
+def test_an_endless_mp4_index_is_refused():
+    source = core.Source(core.CollectorSink())
+    with pytest.raises(RuntimeError, match="Corrupt MP4 index"):
+        source.feed(box(b"ftyp", b"isom") + struct.pack(">I", 0xFFFFFFF0) + b"moov")
+
+
+@pytest.mark.parametrize("count", [2**22 + 1, 2**24 - 1, 2**32 - 1])
+def test_a_tiny_mp4_index_can_not_declare_endless_samples(count):
+    table = (
+        full(b"stts", struct.pack(">III", 1, 0xFFFFFFFF, 1024))
+        + full(b"stsc", struct.pack(">IIII", 1, 1, 0xFFFFFFFF, 1))
+        + full(b"stsz", struct.pack(">II", 4, count))
+        + full(b"stco", struct.pack(">II", 1, 5000))
+    )
+    source = core.Source(core.CollectorSink())
+
+    def feed():
+        with pytest.raises(RuntimeError, match="Corrupt MP4 sample table"):
+            source.feed(aac_moov(table))
+
+    assert growth_of(feed) < 250
+
+
+def test_tiny_mp4_fragments_can_not_declare_endless_samples():
+    source = core.Source(core.CollectorSink())
+
+    def feed():
+        source.feed(FRAGMENTED)
+        with pytest.raises(RuntimeError, match="Corrupt MP4 fragment"):
+            for _ in range(20):
+                source.feed(moof(2**18, 4))
+
+    assert growth_of(feed) < 100
+
+
+def test_tiny_mp4_fragments_can_not_keep_the_cpu_busy():
+    """Each fragment of a few bytes had every waiting sample sorted again."""
+
+    def fragment(count, at):
+        tfhd = box(b"tfhd", struct.pack(">IIII", 0x020018, 1, 1024, 4))
+        trun = box(b"trun", struct.pack(">III", 1, count, at))
+        return box(b"moof", box(b"traf", tfhd + trun))
+
+    source = core.Source(core.CollectorSink())
+    source.feed(FRAGMENTED + fragment(2**19, 2**30))
+    began = time.monotonic()
+    with pytest.raises(RuntimeError, match="Corrupt MP4 fragment"):
+        for index in range(200):
+            source.feed(fragment(1, 2**29 - index * 200))
+    assert time.monotonic() - began < 1
+
+
+def test_mp4_samples_that_share_their_bytes_are_sent_once():
+    count = 2**16
+    head = aac_moov()
+    table = (
+        full(b"stts", struct.pack(">III", 1, count, 1024))
+        + full(b"stsc", struct.pack(">IIII", 1, 1, 1, 1))
+        + full(b"stsz", struct.pack(">II", 2**16, count))
+    )
+    offset = len(head) + len(table) + 12 + 4 + 4 * count + 8
+    head = aac_moov(
+        table
+        + full(b"stco", struct.pack(">I", count) + struct.pack(">I", offset) * count)
+    )
+    sink = core.CollectorSink()
+    source = core.Source(sink)
+
+    def feed():
+        source.feed(head)
+        source.feed(struct.pack(">I", 2**20) + b"mdat" + bytes(2**20 - 8))
+
+    assert growth_of(feed) < 100
+    assert len(sink.frames) == 1
+
+
+def test_an_mp4_sample_no_message_can_carry_is_not_buffered():
+    sink = core.CollectorSink()
+    source = core.Source(sink)
+    source.feed(FRAGMENTED + moof(1, 200 * 2**20))
+
+    def feed():
+        source.feed(struct.pack(">I", 200 * 2**20 + 8) + b"mdat")
+        for _ in range(200):
+            source.feed(bytes(2**20))
+
+    assert growth_of(feed) < 30
+    source.feed(moof(1, 4) + box(b"mdat", b"AAAA"))
+    assert [frame["data"] for frame in sink.frames] == [b"AAAA"]
+
+
+def test_an_endless_ts_unit_is_given_up():
+    sink = core.CollectorSink()
+    source = core.Source(sink)
+    pmt = PMT.replace(b"\x0f\xe1\1", b"\x1b\xe1\1")
+    unit = b"\0\0\1\xe0\0\0\x80\x80\5\x21\0\1\0\1" + interframe()
+    source.feed(packet(0, PAT) + packet(0x1000, pmt) + packet(0x101, unit))
+
+    def feed():
+        rest = (b"\x47\x01\x01\x10" + b"\x11" * 184) * 5000
+        for _ in range(200):
+            source.feed(rest)
+
+    assert growth_of(feed) < 30
+    source.feed(packet(0x101, unit) * 2)
+    assert [frame["data"] for frame in sink.frames] == [interframe()]
+
+
+def test_a_source_whose_clock_stands_still_does_not_fill_the_memory():
+    with RtmpTestServer(stall_after_media=1) as server:
+        client = core.connect(URL.format(server.port), "key")
+        publisher = core.Publisher()
+        publisher.attach(client)
+        config = core.avcc_describe(keyframe())["record"]
+        frame = keyframe() + bytes([1]) * 2**20
+        stop = threading.Event()
+
+        def feed():
+            for _ in range(300):
+                if stop.is_set():
+                    return
+                publisher.feed_video(0, 0, frame, True, config)
+
+        before = resident_mb()
+        feeder = threading.Thread(target=feed)
+        feeder.start()
+        try:
+            feeder.join(2)
+            assert feeder.is_alive()  # Held back.
+            assert resident_mb() - before < 120
+        finally:
+            stop.set()
+            client.close()
+            publisher.stop()
+            feeder.join(5)
+            server.release.set()
+
+
+def test_a_frame_no_message_can_carry_does_not_break_the_stream(session):
+    server, publisher = session
+    config = core.avcc_describe(keyframe())["record"]
+    publisher.feed_video(0, 0, keyframe(), True, config)
+    publisher.feed_video(40, 40, interframe() + bytes([1]) * 17 * 2**20, False, b"")
+    publisher.feed_video(80, 80, interframe(), False, b"")  # Refers to it.
+    publisher.feed_video(120, 120, keyframe(), True, config)
+    assert publisher.drain(3)
+    assert publisher.connected
+    assert wait_for(lambda: len([m for m in server.media if m[0] == 9]) == 3)
+    assert publisher.frames_dropped == 2

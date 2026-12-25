@@ -5,6 +5,7 @@
 
 #include "flv.h"
 #include "h264.h"
+#include "sink.h"
 
 namespace tgrtmp {
 
@@ -220,6 +221,11 @@ void TsDemuxer::process_pes(const unsigned char *payload, size_t length, bool pu
     if (!pusi) {
         if (pes.started)
             pes.buffer.append(reinterpret_cast<const char *>(payload), length);
+        if (pes.buffer.size() > MAX_FRAME) {
+            // It never ends: give it up, the next unit starts afresh.
+            pes.started = false;
+            pes.buffer = {};
+        }
         return;
     }
     // A payload unit starts: the previous one is complete.

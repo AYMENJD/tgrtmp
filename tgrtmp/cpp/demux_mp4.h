@@ -50,21 +50,13 @@ class Mp4Demuxer {
 
   private:
     struct SampleOut {
+        // A movie has millions of these: ordered to leave no padding.
         uint64_t offset = 0; // Absolute file offset.
         uint32_t size = 0;
+        uint16_t track = 0;
+        bool sync = false;
         int64_t dts = 0; // In the track's timescale.
         int64_t pts = 0;
-        bool sync = false;
-        size_t track = 0;
-    };
-
-    // One sample of a progressive track, in decoding order.
-    struct Sample {
-        uint64_t offset = 0; // Absolute file offset.
-        uint32_t size = 0;
-        int64_t dts = 0; // In the track's timescale.
-        int64_t cts = 0; // Composition offset (pts = dts + cts).
-        bool sync = false;
     };
 
     struct Track {
@@ -76,8 +68,6 @@ class Mp4Demuxer {
         // Fragmented state.
         int64_t dts = 0;
         uint32_t default_duration = 0, default_size = 0, default_flags = 0;
-        // Progressive state.
-        std::vector<Sample> samples;
     };
 
     // Processes as many complete top-level boxes of `buffer_` as possible.
@@ -86,7 +76,8 @@ class Mp4Demuxer {
     void parse_moof(std::string_view box, uint64_t moof_offset, const DemuxSink &sink);
     void parse_stsd(Track &track, std::string_view stsd);
     void parse_esds(Track &track, std::string_view esds);
-    void parse_stbl(Track &track, std::string_view stbl);
+    // Expands the sample table of the last track into `pending_`.
+    void parse_stbl(std::string_view stbl);
     // Emits the samples fully covered by the window; returns the covered
     // byte count (the window never advances past a straddling sample).
     size_t emit_from_mdat(std::string_view content, uint64_t content_start, const DemuxSink &sink);
@@ -96,6 +87,7 @@ class Mp4Demuxer {
     std::string buffer_;
     std::function<void(const std::string &)> warner_;
     uint64_t position_ = 0; // Absolute offset of buffer_[0].
+    uint64_t skip_ = 0;     // Bytes left of a box nothing needs.
     bool moov_parsed_ = false;
     bool primed_ = false; // The table came from a tail moov; data feeds carry absolute offsets.
     bool fragmented_ = false;

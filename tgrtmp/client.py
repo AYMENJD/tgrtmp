@@ -14,7 +14,7 @@ ZERO_MEDIA = (
 )
 
 # The largest moov box a recovery is willing to read.
-_MOOV_CAP = 256 * 1024 * 1024
+_MOOV_CAP = 128 * 1024 * 1024
 
 
 def _tail_moov(handle):
