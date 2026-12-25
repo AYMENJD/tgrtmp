@@ -1,5 +1,6 @@
 #include "demux_mkv.h"
 
+#include <algorithm>
 #include <cstring>
 #include <stdexcept>
 
@@ -29,6 +30,10 @@ constexpr uint64_t kBlock = 0xA1;
 constexpr uint64_t kReferenceBlock = 0xFB;
 
 constexpr int TRACK_TYPE_VIDEO = 1;
+
+// The largest element worth buffering: no frame or header comes close, and a
+// damaged size would hold the stream until the source ends.
+constexpr uint64_t MAX_ELEMENT = 64 * 1024 * 1024;
 
 std::string_view as_view(const std::string &data, size_t offset, uint64_t length) {
     return std::string_view(data).substr(offset, static_cast<size_t>(length));
@@ -60,7 +65,12 @@ uint64_t MkvDemuxer::read_id(bool &ok) {
     uint64_t value = first;
     for (int mask = 0x80; mask > 0 && !(first & mask); mask >>= 1)
         ++length;
-    if (length > 8 || pos_ + length > buffer_.size()) {
+    if (length > 4) { // Element ids have at most four bytes.
+        corrupt_ = true;
+        ok = false;
+        return 0;
+    }
+    if (pos_ + length > buffer_.size()) {
         ok = false;
         return 0;
     }
@@ -83,6 +93,7 @@ uint64_t MkvDemuxer::read_size(bool &ok, bool &unknown) {
     for (int mask = 0x80; mask > 0 && !(first & mask); mask >>= 1)
         ++length;
     if (length > 8 || pos_ + length > buffer_.size()) {
+        corrupt_ = length > 8;
         ok = false;
         return 0;
     }
@@ -96,7 +107,32 @@ uint64_t MkvDemuxer::read_size(bool &ok, bool &unknown) {
     return value;
 }
 
+void MkvDemuxer::resync() {
+    if (tracks_.empty())
+        fail("Corrupt MKV element: the stream is damaged before its tracks");
+    corrupt_ = false;
+    state_ = State::Resync;
+    ++pos_; // Past the element that did not parse.
+}
+
 bool MkvDemuxer::step(const DemuxSink &sink) {
+    if (skip_ > 0) {
+        const uint64_t take = std::min<uint64_t>(skip_, buffer_.size() - pos_);
+        pos_ += static_cast<size_t>(take);
+        skip_ -= take;
+        if (skip_ > 0)
+            return false;
+    }
+    if (state_ == State::Resync) {
+        const size_t found = buffer_.find("\x1F\x43\xB6\x75", pos_);
+        if (found == std::string::npos) {
+            // The id may straddle two feeds.
+            pos_ = std::max(pos_, buffer_.size() - std::min<size_t>(buffer_.size(), 3));
+            return false;
+        }
+        pos_ = found;
+        state_ = State::Segment;
+    }
     if (state_ == State::EbmlHeader) {
         // The file begins with the EBML header, then the Segment.
         if (buffer_.size() - pos_ < 4)
@@ -112,13 +148,13 @@ bool MkvDemuxer::step(const DemuxSink &sink) {
         bool ok = false, unknown = false;
         size_t before = pos_;
         uint64_t id = read_id(ok);
+        uint64_t size = ok ? read_size(ok, unknown) : 0;
         if (!ok) {
             pos_ = before;
-            return false;
-        }
-        uint64_t size = read_size(ok, unknown);
-        if (!ok) {
-            pos_ = before;
+            if (corrupt_) {
+                resync();
+                return true;
+            }
             return false;
         }
         if (id == kCluster) {
@@ -134,6 +170,12 @@ bool MkvDemuxer::step(const DemuxSink &sink) {
         if (unknown) {
             throw std::runtime_error("Unsupported MKV element of unknown size");
         }
+        if (id != kInfo && id != kTracks) {
+            skip_ = size; // SeekHead/Cues/Chapters/Tags/Attachments.
+            return true;
+        }
+        if (size > MAX_ELEMENT)
+            fail("Corrupt MKV element: its size is out of range");
         if (buffer_.size() - pos_ < size) {
             pos_ = before;
             return false;
@@ -155,6 +197,10 @@ bool MkvDemuxer::step(const DemuxSink &sink) {
     uint64_t id = read_id(ok);
     if (!ok) {
         pos_ = before;
+        if (corrupt_) {
+            resync();
+            return true;
+        }
         return false;
     }
     if (id == kCluster) {
@@ -163,37 +209,34 @@ bool MkvDemuxer::step(const DemuxSink &sink) {
         pos_ = before;
         return true;
     }
-    size_t after_id = pos_;
-    if (!cluster_unknown_size_) {
-        // A child that does not fit the remaining size also ends the cluster.
-        uint64_t size_probe = read_size(ok, unknown);
-        if (!ok) {
-            pos_ = before;
-            return false;
-        }
-        if (unknown || size_probe > cluster_remaining_) {
-            state_ = State::Segment;
-            pos_ = before;
-            return true;
-        }
-        pos_ = after_id; // Rewind past the id only: the size is re-read.
-    }
     uint64_t size = read_size(ok, unknown);
     if (!ok) {
         pos_ = before;
+        if (corrupt_) {
+            resync();
+            return true;
+        }
         return false;
     }
-    if (!unknown) {
-        if (buffer_.size() - pos_ < size) {
-            pos_ = before;
-            return false;
-        }
-        if (!cluster_unknown_size_)
-            cluster_remaining_ -= size + (pos_ - before);
+    if (!cluster_unknown_size_ && (unknown || size + (pos_ - before) > cluster_remaining_)) {
+        // A child that does not fit the remaining size also ends the cluster.
+        state_ = State::Segment;
+        pos_ = before;
+        return true;
     }
-    parse_cluster_element(id, size, unknown, sink);
-    if (!unknown)
-        pos_ += static_cast<size_t>(size);
+    if (unknown || size > MAX_ELEMENT) {
+        pos_ = before;
+        resync();
+        return true;
+    }
+    if (buffer_.size() - pos_ < size) {
+        pos_ = before;
+        return false;
+    }
+    if (!cluster_unknown_size_)
+        cluster_remaining_ -= size + (pos_ - before);
+    parse_cluster_element(id, size, sink);
+    pos_ += static_cast<size_t>(size);
     return true;
 }
 
@@ -218,6 +261,10 @@ void MkvDemuxer::parse_segment_element(uint64_t id, uint64_t size, bool, const D
                 return value;
             };
             auto read_local_size = [&](size_t &at, bool &unk) -> uint64_t {
+                if (at >= data.size()) {
+                    ok = false;
+                    return 0;
+                }
                 unsigned char first = static_cast<unsigned char>(data[at]);
                 int length = 1;
                 for (int mask = 0x80; mask > 0 && !(first & mask); mask >>= 1)
@@ -253,7 +300,6 @@ void MkvDemuxer::parse_segment_element(uint64_t id, uint64_t size, bool, const D
     } else if (id == kTracks) {
         parse_tracks(as_view(buffer_, pos_, size));
     }
-    // SeekHead/Cues/Chapters/Tags/Attachments: skipped.
 }
 
 void MkvDemuxer::parse_tracks(std::string_view data) {
@@ -371,13 +417,7 @@ void MkvDemuxer::enter_cluster(uint64_t size, bool unknown) {
     cluster_unknown_size_ = unknown;
 }
 
-void MkvDemuxer::parse_cluster_element(uint64_t id, uint64_t size, bool unknown,
-                                       const DemuxSink &sink) {
-    if (unknown) {
-        // Only SimpleBlock/BlockGroup of unknown size would be pathological;
-        // bail out rather than misparse the stream.
-        throw std::runtime_error("Unsupported MKV block of unknown size");
-    }
+void MkvDemuxer::parse_cluster_element(uint64_t id, uint64_t size, const DemuxSink &sink) {
     if (id == kClusterTimestamp && size <= 8) {
         cluster_ticks_ = 0;
         for (uint64_t i = 0; i < size; ++i) {
@@ -456,11 +496,10 @@ void MkvDemuxer::parse_block(std::string_view block, bool simple, const DemuxSin
     if (track == nullptr)
         return; // A track we do not publish (or unknown).
 
-    int64_t timecode = static_cast<int8_t>(block[at]); // Sign-extended high byte.
-    timecode = (timecode << 8) | static_cast<unsigned char>(block[at + 1]);
+    // Relative to the cluster, and signed.
+    int64_t timecode = static_cast<int16_t>((static_cast<unsigned char>(block[at]) << 8) |
+                                            static_cast<unsigned char>(block[at + 1]));
     at += 2;
-    if (timecode < -32768 || timecode > 32767)
-        timecode = static_cast<int16_t>(timecode);
     unsigned char flags = static_cast<unsigned char>(block[at]);
     at += 1;
     bool keyframe = simple ? (flags & 0x80) != 0 : group_keyframe;
@@ -520,17 +559,15 @@ void MkvDemuxer::parse_block(std::string_view block, bool simple, const DemuxSin
                 return;
             if (i > 0) {
                 // Sizes after the first are relative deltas.
-                int64_t signed_value = static_cast<int64_t>(
-                    value - ((static_cast<uint64_t>(1) << (7 * vlength - 1)) - 1));
-                value = static_cast<uint64_t>(
-                    static_cast<int64_t>(sizes[static_cast<size_t>(i) - 1]) + signed_value);
+                value -= (static_cast<uint64_t>(1) << (7 * vlength - 1)) - 1;
+                value += sizes[static_cast<size_t>(i) - 1];
             }
             sizes[static_cast<size_t>(i)] = static_cast<size_t>(value);
         }
     }
     size_t consumed = 0;
     for (int i = 0; i < count - 1; ++i) {
-        if (consumed + sizes[static_cast<size_t>(i)] > payload.size())
+        if (sizes[static_cast<size_t>(i)] > payload.size() - consumed)
             return;
         emit_frame(*track, payload.substr(consumed, sizes[static_cast<size_t>(i)]), base_ns,
                    keyframe, static_cast<size_t>(i), sink);

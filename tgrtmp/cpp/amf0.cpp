@@ -1,5 +1,6 @@
 #include "amf0.h"
 
+#include <algorithm>
 #include <cstring>
 
 namespace tgrtmp::amf0 {
@@ -41,6 +42,7 @@ void put_be16(std::string &out, uint32_t v) {
 struct Decoder {
     std::string_view data;
     size_t offset = 0;
+    int depth = 0;
 
     [[noreturn]] static void fail(const char *what) { throw std::runtime_error(what); }
 
@@ -108,6 +110,13 @@ struct Decoder {
     }
 
     AmfValue decode_value() {
+        // Every level is a stack frame, and the bytes come from the peer.
+        struct Level {
+            int &depth;
+            ~Level() { --depth; }
+        } level{++depth};
+        if (depth > 32)
+            fail("AMF0 data nested too deeply");
         switch (uint8_t marker = u8(); marker) {
         case MARKER_NUMBER:
             return AmfValue(f64());
@@ -134,7 +143,7 @@ struct Decoder {
         case MARKER_STRICT_ARRAY: {
             uint32_t count = u32();
             std::vector<AmfValue> list;
-            list.reserve(count);
+            list.reserve(std::min<size_t>(count, data.size() - offset)); // At least a byte each.
             for (uint32_t i = 0; i < count; ++i)
                 list.push_back(decode_value());
             return AmfValue(std::move(list));
@@ -207,7 +216,7 @@ void encode(std::string &out, const AmfValue &value) {
 }
 
 std::vector<AmfValue> decode(std::string_view data) {
-    Decoder decoder{data, 0};
+    Decoder decoder{data};
     std::vector<AmfValue> values;
     while (decoder.offset < data.size()) {
         values.push_back(decoder.decode_value());

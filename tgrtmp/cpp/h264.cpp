@@ -60,6 +60,9 @@ int sub_width_c(int chroma_format_idc) {
     return chroma_format_idc == 0 || chroma_format_idc == 3 ? 1 : 2;
 }
 
+// Only 4:2:0 halves the lines; 4:2:2 halves the columns alone.
+int sub_height_c(int chroma_format_idc) { return chroma_format_idc == 1 ? 2 : 1; }
+
 void skip_scaling_list(BitReader &r, int size) {
     int last_scale = 8, next_scale = 8;
     for (int i = 0; i < size * 8 / 8; ++i) { // size entries of delta_scale.
@@ -168,7 +171,7 @@ bool sps_dimensions(std::string_view sps, int &width, int &height) {
             int crop_top = r.ue();
             int crop_bottom = r.ue();
             int sw = sub_width_c(chroma_format_idc);
-            int sh = sub_width_c(chroma_format_idc); // SubHeightC mirrors SubWidthC.
+            int sh = sub_height_c(chroma_format_idc);
             w -= (crop_left + crop_right) * sw;
             h -= (crop_top + crop_bottom) * sh * (2 - frame_mbs_only);
         }

@@ -236,14 +236,12 @@ bool ChunkParser::parse_chunk(std::string_view data, size_t &consumed) {
 
     StreamState &state = *state_for(chunk_stream);
     uint32_t field = 0;
+    uint32_t message_length = state.length;
     if (format <= 2)
         field = read_be24(base + offset);
-    if (format <= 1) {
-        state.length = read_be24(base + offset + 3);
-        state.type = base[offset + 6];
-    }
-    if (format == 0)
-        state.stream = read_le32(base + offset + 7);
+    if (format <= 1)
+        message_length = read_be24(base + offset + 3);
+    const size_t header = offset;
     offset += HEADER_LENGTH[format];
 
     bool extended = (format <= 2) ? (field == 0xFFFFFF) : state.extended;
@@ -255,23 +253,35 @@ bool ChunkParser::parse_chunk(std::string_view data, size_t &consumed) {
         offset += 4;
     }
 
-    bool starting = state.payload.empty();
+    // A new header in the middle of a message abandons what came of it.
+    const size_t have =
+        format == 3 || state.payload.size() < message_length ? state.payload.size() : 0;
+    size_t remaining = message_length - have;
+    size_t take = incoming_chunk_size_ < remaining ? incoming_chunk_size_ : remaining;
+    if (length < offset + take)
+        return false;
+
+    // The chunk is complete. Only now does it change the state: a chunk that
+    // arrives in pieces is parsed again from its header on every feed, and a
+    // timestamp delta must be applied once.
+    if (have == 0)
+        state.payload.clear();
+    if (format <= 1) {
+        state.length = message_length;
+        state.type = base[header + 6];
+    }
     if (format == 0) {
+        state.stream = read_le32(base + header + 7);
         state.timestamp = field;
         state.delta = 0;
     } else if (format <= 2) {
         state.delta = field;
         state.timestamp += field;
-    } else if (starting) {
+    } else if (state.payload.empty()) {
         // A new message that reuses the previous header: advance its timestamp.
         state.timestamp += state.delta;
     }
     state.extended = extended;
-
-    size_t remaining = state.length - state.payload.size();
-    size_t take = incoming_chunk_size_ < remaining ? incoming_chunk_size_ : remaining;
-    if (length < offset + take)
-        return false;
     state.payload.append(data.substr(offset, take));
     consumed = offset + take;
 

@@ -100,6 +100,8 @@ void parse_audio_specific_config(std::string_view asc, int &object_type, int &fr
             "AAC audio with an explicit sampling frequency is not supported, please re-encode it "
             "at a standard rate (e.g. 48000 Hz)");
     }
+    if (frequency_index > 12)
+        throw std::runtime_error("reserved sampling frequency index in the AudioSpecificConfig");
     channels = read(4);
     if (channels == 0) {
         throw std::runtime_error(

@@ -60,7 +60,7 @@ class TsDemuxer {
     struct PesAssembly {
         bool started = false;
         std::string buffer;
-        int64_t pts = 0, dts = 0; // 90 kHz ticks.
+        int64_t pts = 0, dts = 0; // 90 kHz ticks, unwrapped.
     };
 
     void process_packet(const unsigned char *p, const DemuxSink &sink);
@@ -69,6 +69,7 @@ class TsDemuxer {
                      const DemuxSink &sink);
     void emit_video(const DemuxSink &sink);
     void emit_audio(const DemuxSink &sink);
+    int64_t unwrap(int64_t ticks);
     void check_discontinuity(int64_t dts_ms, const DemuxSink &sink);
 
     std::string buffer_;
@@ -78,6 +79,7 @@ class TsDemuxer {
     PesAssembly video_pes_, audio_pes_;
     bool video_first_ = true;
     int64_t last_video_dts_ = INT64_MIN;
+    int64_t last_ticks_ = INT64_MIN; // The last unwrapped timestamp of any track.
     std::function<void(const char *)> warner_;
     uint64_t fed_bytes_ = 0;
     bool warned_no_pmt_ = false;

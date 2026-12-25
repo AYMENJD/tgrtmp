@@ -34,15 +34,19 @@ bool TsDemuxer::PsiAssembler::feed(const unsigned char *payload, size_t length,
                                    std::string &section, bool pusi) {
     if (length == 0)
         return false;
-    if (!collecting_) {
-        if (!pusi)
-            return false;            // A section can only start on a payload-unit start.
+    if (pusi) {
+        // A payload-unit start always begins a section: one that lost its
+        // packets must not swallow every section that follows.
         size_t pointer = payload[0]; // pointer_field.
+        buffer_.clear();
+        collecting_ = false;
         if (1 + pointer > length)
             return false;
         payload += 1 + pointer;
         length -= 1 + pointer;
         collecting_ = true;
+    } else if (!collecting_) {
+        return false; // A section can only start on a payload-unit start.
     }
     buffer_.append(reinterpret_cast<const char *>(payload), length);
     if (buffer_.size() < 3)
@@ -109,6 +113,13 @@ void TsDemuxer::process_packet(const unsigned char *p, const DemuxSink &sink) {
     if ((af_control & 0x02) != 0 && (pid == video_pid_ || pid == audio_pid_)) {
         size_t af_length = p[4];
         if (af_length > 0 && (p[5] & 0x80) != 0) {
+            // The unit in flight still belongs to the timeline before it.
+            if ((p[1] & 0x40) != 0) {
+                if (pid == video_pid_)
+                    emit_video(sink);
+                else
+                    emit_audio(sink);
+            }
             DemuxFrame jump;
             jump.kind = DemuxFrame::Kind::Discontinuity;
             sink(std::move(jump));
@@ -139,6 +150,8 @@ void TsDemuxer::process_psi(const unsigned char *payload, size_t length, bool pu
 
     if (pid == 0) {
         // Program association: the program map PID of the first program.
+        if (section.size() < 12)
+            return;
         size_t offset = 8;
         size_t end = section.size() - 4; // Minus the CRC32.
         while (offset + 4 <= end) {
@@ -155,6 +168,8 @@ void TsDemuxer::process_psi(const unsigned char *payload, size_t length, bool pu
     }
 
     // Program map: pick the H.264 video and the ADTS AAC streams.
+    if (section.size() < 16)
+        return;
     size_t section_length = (static_cast<size_t>(u8(section, 1) & 0x0F) << 8) | u8(section, 2);
     size_t program_info = (static_cast<size_t>(u8(section, 10) & 0x0F) << 8) | u8(section, 11);
     size_t offset = 12 + program_info;
@@ -223,11 +238,30 @@ void TsDemuxer::process_pes(const unsigned char *payload, size_t length, bool pu
     int flags = payload[7];
     bool has_pts = (flags & 0x80) != 0;
     bool has_dts = (flags & 0x40) != 0;
-    pes.pts = has_pts ? pes_timestamp(payload + 9) : 0;
-    pes.dts = has_dts ? pes_timestamp(payload + 14) : pes.pts;
+    if ((has_pts && header_length < 5) || (has_dts && header_length < 10))
+        return;
+    pes.pts = has_pts ? unwrap(pes_timestamp(payload + 9)) : 0;
+    pes.dts = has_dts ? unwrap(pes_timestamp(payload + 14)) : pes.pts;
     pes.buffer.append(reinterpret_cast<const char *>(payload) + 9 + header_length,
                       length - 9 - header_length);
     pes.started = true;
+}
+
+int64_t TsDemuxer::unwrap(int64_t ticks) {
+    // The clock has 33 bits: it starts over every 26.5 hours, in the middle
+    // of a live channel. The value nearest to the last one continues it.
+    constexpr int64_t period = int64_t(1) << 33;
+    if (last_ticks_ != INT64_MIN) {
+        const int64_t last = ((last_ticks_ % period) + period) % period;
+        int64_t step = ticks - last;
+        if (step > period / 2)
+            step -= period;
+        else if (step < -period / 2)
+            step += period;
+        ticks = last_ticks_ + step;
+    }
+    last_ticks_ = ticks;
+    return ticks;
 }
 
 void TsDemuxer::check_discontinuity(int64_t dts_ms, const DemuxSink &sink) {

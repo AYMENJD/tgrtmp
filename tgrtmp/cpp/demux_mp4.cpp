@@ -51,6 +51,8 @@ constexpr uint32_t kHvc1 = make_box_type('h', 'v', 'c', '1');
 constexpr uint32_t kHev1 = make_box_type('h', 'e', 'v', '1');
 
 uint32_t rd32(std::string_view data, size_t offset) {
+    if (offset > data.size() || data.size() - offset < 4)
+        throw std::runtime_error("Truncated MP4 box");
     return (static_cast<uint32_t>(static_cast<unsigned char>(data[offset])) << 24) |
            (static_cast<uint32_t>(static_cast<unsigned char>(data[offset + 1])) << 16) |
            (static_cast<uint32_t>(static_cast<unsigned char>(data[offset + 2])) << 8) |
@@ -60,6 +62,9 @@ uint32_t rd32(std::string_view data, size_t offset) {
 uint64_t rd64(std::string_view data, size_t offset) {
     return (static_cast<uint64_t>(rd32(data, offset)) << 32) | rd32(data, offset + 4);
 }
+
+// More samples than any real table of a constant size, or fragment, holds.
+constexpr size_t MAX_SAMPLES = size_t(1) << 24;
 
 int32_t rds32(std::string_view data, size_t offset) {
     return static_cast<int32_t>(rd32(data, offset));
@@ -116,9 +121,7 @@ void Mp4Demuxer::prime(std::string_view moov_box, const DemuxSink &sink) {
         parse_moov(moov_box.substr(header), sink);
     }
 
-    // The blind pass may have buffered the whole file: with the table in
-    // hand those bytes are dead weight, since the caller replays the media
-    // from offset 0 through feed_at().
+    // The caller replays the media from offset 0 through feed_at().
     buffer_.clear();
     at_offset_ = 0;
     at_set_ = false;
@@ -267,9 +270,8 @@ void Mp4Demuxer::parse_moov(std::string_view box, const DemuxSink &) {
             break;
         case kMdhd:
             if (!tracks_.empty()) {
-                tracks_.back().timescale = static_cast<unsigned char>(content[0]) == 1
-                                               ? rd32(content, 20)
-                                               : rd32(content, 12);
+                tracks_.back().timescale =
+                    rd32(content, 0) >> 24 == 1 ? rd32(content, 20) : rd32(content, 12);
             }
             break;
         case kHdlr:
@@ -281,8 +283,8 @@ void Mp4Demuxer::parse_moov(std::string_view box, const DemuxSink &) {
             if (!tracks_.empty()) {
                 // version/flags(4) then v0: times(4+4), v1: times(8+8),
                 // and only then the track id.
-                tracks_.back().id = static_cast<int>(
-                    rd32(content, static_cast<unsigned char>(content[0]) == 1 ? 20 : 12));
+                tracks_.back().id =
+                    static_cast<int>(rd32(content, rd32(content, 0) >> 24 == 1 ? 20 : 12));
             }
             break;
         case kTrex:
@@ -330,7 +332,10 @@ void Mp4Demuxer::parse_moov(std::string_view box, const DemuxSink &) {
         // Progressive: expand every track's samples into the pending list,
         // ordered by file offset.
         for (size_t index = 0; index < tracks_.size(); ++index) {
-            for (const Sample &sample : tracks_[index].samples) {
+            // The table of a movie takes megabytes: one copy is enough.
+            const std::vector<Sample> samples = std::move(tracks_[index].samples);
+            tracks_[index].samples = {};
+            for (const Sample &sample : samples) {
                 pending_.push_back(SampleOut{sample.offset, sample.size, sample.dts,
                                              sample.dts + sample.cts, sample.sync, index});
             }
@@ -510,6 +515,8 @@ void Mp4Demuxer::parse_stbl(Track &track, std::string_view stbl) {
     std::vector<Entry2> stts, ctts, stsc;
     std::vector<uint64_t> chunk_offsets;
     std::vector<uint32_t> sizes;
+    uint32_t uniform_size = 0; // Every sample has it, when set.
+    size_t sample_count = 0;
     std::vector<uint32_t> sync;
 
     struct Level {
@@ -576,14 +583,15 @@ void Mp4Demuxer::parse_stbl(Track &track, std::string_view stbl) {
             break;
         }
         case kStsz: {
-            uint32_t uniform = rd32(content, 4);
+            uniform_size = rd32(content, 4);
             size_t count = rd32(content, 8);
-            if (uniform != 0) {
-                sizes.assign(count, uniform);
+            if (uniform_size != 0) {
+                sample_count = count; // Not a table: the media bounds it.
             } else {
                 for (size_t i = 0; i < count && 12 + i * 4 + 4 <= content.size(); ++i) {
                     sizes.push_back(rd32(content, 12 + i * 4));
                 }
+                sample_count = sizes.size();
             }
             break;
         }
@@ -599,24 +607,27 @@ void Mp4Demuxer::parse_stbl(Track &track, std::string_view stbl) {
         }
     }
 
-    if (sizes.empty() || chunk_offsets.empty())
+    if (sample_count == 0 || chunk_offsets.empty())
         return;
     track.samples.reserve(sizes.size());
+    size_t stsc_index = 0;
     int64_t dts = 0;
     size_t sample_index = 0;
     size_t stts_index = 0, stts_left = stts.empty() ? 0 : stts[0].a;
     size_t ctts_index = 0, ctts_left = ctts.empty() ? 0 : ctts[0].a;
     int64_t ctts_value = 0;
-    for (size_t chunk = 0; chunk < chunk_offsets.size() && sample_index < sizes.size(); ++chunk) {
+    for (size_t chunk = 0; chunk < chunk_offsets.size() && sample_index < sample_count; ++chunk) {
+        // The runs of the table are in chunk order.
+        while (stsc_index + 1 < stsc.size() && stsc[stsc_index + 1].a <= chunk + 1)
+            ++stsc_index;
         uint32_t per_chunk = 0;
-        for (size_t i = stsc.size(); i > 0; --i) {
-            if (stsc[i - 1].a <= chunk + 1) {
-                per_chunk = stsc[i - 1].b;
-                break;
-            }
-        }
+        if (stsc_index < stsc.size() && stsc[stsc_index].a <= chunk + 1)
+            per_chunk = stsc[stsc_index].b;
         uint64_t offset = chunk_offsets[chunk];
-        for (uint32_t s = 0; s < per_chunk && sample_index < sizes.size(); ++s) {
+        for (uint32_t s = 0; s < per_chunk && sample_index < sample_count; ++s) {
+            const uint32_t sample_size = uniform_size ? uniform_size : sizes[sample_index];
+            if (uniform_size && track.samples.size() >= MAX_SAMPLES)
+                fail("Corrupt MP4 sample table");
             while (stts_left == 0 && stts_index + 1 < stts.size()) {
                 ++stts_index;
                 stts_left = stts[stts_index].a;
@@ -635,9 +646,8 @@ void Mp4Demuxer::parse_stbl(Track &track, std::string_view stbl) {
             bool sync_sample = sync.empty()
                                    ? true
                                    : std::binary_search(sync.begin(), sync.end(), sample_index + 1);
-            track.samples.push_back(
-                Sample{offset, sizes[sample_index], dts, ctts_value, sync_sample});
-            offset += sizes[sample_index];
+            track.samples.push_back(Sample{offset, sample_size, dts, ctts_value, sync_sample});
+            offset += sample_size;
             dts += delta;
             ++sample_index;
         }
@@ -788,6 +798,9 @@ void Mp4Demuxer::parse_moof(std::string_view box, uint64_t moof_offset, const De
             uint64_t position =
                 moof_base_ + static_cast<uint64_t>(std::max<int64_t>(0, data_offset));
             int64_t dts = track->dts;
+            // Samples without fields of their own take no bytes here.
+            if (count > MAX_SAMPLES)
+                fail("Corrupt MP4 fragment");
             for (size_t i = 0; i < count && offset <= content.size(); ++i) {
                 uint32_t duration = track->default_duration;
                 uint32_t sample_size = track->default_size;
@@ -851,6 +864,10 @@ size_t Mp4Demuxer::emit_from_mdat(std::string_view content, uint64_t content_sta
         last_emitted_end_ = std::max(last_emitted_end_, sample.offset + sample.size);
         pending_.pop_front();
     }
+    // No sample waits for these bytes: other tracks, padding, or the media of
+    // a file whose index is at the end, which is replayed once that is known.
+    if (pending_.empty())
+        covered = content.size();
     return covered;
 }
 
