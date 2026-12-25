@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 
 #include "flv.h"
 #include "h264.h"
@@ -140,7 +141,6 @@ void Publisher::reset_timeline() {
     last_video_dts_ = INT64_MIN;
     last_sent_video_ts_ = last_sent_audio_ts_ = 0;
     audio_publishable_ = true;
-    warned_aspect_dims_.clear();
     warned_no_config_ = false;
     warned_hold_ = false;
 }
@@ -284,6 +284,22 @@ uint32_t Publisher::stream_timestamp(int64_t due) const {
     return static_cast<uint32_t>(std::max<int64_t>(0, due - epoch_));
 }
 
+void Publisher::warn_aspect(int width, int height) {
+    // How much further one side is pulled than the other. A few percent go
+    // unnoticed, and an even width can not always be exact: 854x480 is 16:9.
+    const double ratio = (16.0 / 9.0) * height / width;
+    const int percent = static_cast<int>(std::lround((std::max(ratio, 1.0 / ratio) - 1.0) * 100.0));
+    const std::string size = std::to_string(width) + "x" + std::to_string(height);
+    if (percent <= 2 || size == warned_aspect_)
+        return;
+    warned_aspect_ = size;
+    warn("The " + size + " video will look " + std::to_string(percent) + "% too " +
+         (ratio > 1.0 ? "wide" : "tall") +
+         ": Telegram stretches livestreams to 16:9. To keep its shape, add black bars with this "
+         "ffmpeg filter: -vf \"scale=1280:720:force_original_aspect_ratio=decrease,"
+         "pad=1280:720:(ow-iw)/2:(oh-ih)/2\"");
+}
+
 void Publisher::queue_metadata(std::string metadata) {
     // Sent by the sender like everything else: a feeder that writes to a
     // stalled connection would hold the publisher lock for as long.
@@ -417,16 +433,8 @@ void Publisher::feed_video(int64_t dts_ms, int64_t pts_ms, std::string_view anne
                     metadata_ = dims_metadata;
                     queue_metadata(metadata_);
                 }
-                if (dims_ok && width * 9 != height * 16 && warned_aspect_dims_ != dims_metadata) {
-                    warned_aspect_dims_ = dims_metadata;
-                    warn("Telegram scales RTMP livestreams to 1280x720 without keeping the "
-                         "aspect ratio: the " +
-                         std::to_string(width) + "x" + std::to_string(height) +
-                         " video looks stretched; pad it to 16:9 first, e.g. with ffmpeg -i "
-                         "input -vf "
-                         "'scale=1280:720:force_original_aspect_ratio=decrease,"
-                         "pad=1280:720:(ow-iw)/2:(oh-ih)/2' -c:v libx264 -c:a aac output.mp4");
-                }
+                if (dims_ok)
+                    warn_aspect(width, height);
                 avc_header_lost_ = true;
             }
             if (avc_header_lost_ && !avc_config_.empty()) {

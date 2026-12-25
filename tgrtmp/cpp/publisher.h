@@ -181,6 +181,7 @@ class Publisher : public FrameSink {
     // callback may safely touch the publisher.
     void warn(std::string_view message);
     void flush_warnings();
+    void warn_aspect(int width, int height);
 
     Options options_;
     std::shared_ptr<Client> client_;
@@ -208,7 +209,7 @@ class Publisher : public FrameSink {
     std::atomic<void *> logger_obj_{nullptr};
     std::vector<std::string> pending_warnings_;
     bool audio_publishable_ = true;  // The ASC parses (or no audio yet).
-    std::string warned_aspect_dims_; // The dimensions already warned about.
+    std::string warned_aspect_;      // The size already warned about, kept across connections.
     bool warned_no_config_ = false;  // Keyframes without SPS/PPS.
     bool warned_hold_ = false;       // The audio hold expired keyframe-less.
 

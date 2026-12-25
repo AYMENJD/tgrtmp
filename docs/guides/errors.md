@@ -37,7 +37,7 @@ In the blocking API the same condition raises [`SourceError`][tgrtmp.SourceError
 
 ## Warnings: not errors
 
-`player.warnings` collects things the server will tolerate but you should fix: non-16:9 sources that Telegram will stretch, odd audio sample rates. They never stop the session.
+`player.warnings` collects things the server will tolerate but you should fix: sources far enough from 16:9 that Telegram will visibly stretch them, odd audio sample rates. They never stop the session.
 
 ## Misuse: raised at once
 
