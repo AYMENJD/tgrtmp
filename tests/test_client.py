@@ -63,7 +63,7 @@ def test_publish_flow_and_media():
         client.close()  # Idempotent.
         assert client.is_closed
         deadline = time.monotonic() + 5
-        while not server.teardown and time.monotonic() < deadline:
+        while len(server.teardown) < 2 and time.monotonic() < deadline:
             time.sleep(0.01)
         assert "FCUnpublish" in server.teardown and "deleteStream" in server.teardown
         assert client.wait_closed(0.1)
