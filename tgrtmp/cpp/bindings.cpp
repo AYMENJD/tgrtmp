@@ -1,9 +1,9 @@
 // Python bindings (nanobind) for the tgrtmp core.
 
 #include <nanobind/nanobind.h>
+#include <nanobind/stl/shared_ptr.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/string_view.h>
-#include <nanobind/stl/unique_ptr.h>
 #include <nanobind/stl/vector.h>
 
 #include <openssl/crypto.h>
@@ -16,6 +16,7 @@
 #include "flv.h"
 #include "h264.h"
 #include "publisher.h"
+#include "relay.h"
 #include "sink.h"
 #include "source.h"
 
@@ -24,15 +25,18 @@ using namespace tgrtmp;
 
 namespace {
 
-// Media/feeder calls block on the network or the pacer: run them without the
-// GIL. Nothing in the core ever calls back into Python, so this is safe.
+// Calls that wait for the network, the pacer or a lock of the core run
+// without the GIL: a stalled connection must not freeze the interpreter, and
+// the logger, the one way back into Python, takes the GIL itself.
 using release_gil = nb::call_guard<nb::gil_scoped_release>;
 
-Client::Options make_options(bool verify_tls, double connect_timeout, double command_timeout) {
+Client::Options make_options(bool verify_tls, double connect_timeout, double command_timeout,
+                             double send_timeout) {
     Client::Options options;
     options.verify_tls = verify_tls;
     options.connect_timeout_s = connect_timeout;
     options.command_timeout_s = command_timeout;
+    options.send_timeout_s = send_timeout;
     return options;
 }
 
@@ -161,9 +165,7 @@ int publisher_tp_traverse(PyObject *self, visitproc visit, void *arg) {
 
 int publisher_tp_clear(PyObject *self) {
     Publisher *me = nb::inst_ptr<Publisher>(self);
-    PyObject *released = static_cast<PyObject *>(me->release_logger_py());
-    Py_XDECREF(released);
-    me->clear_logger();
+    me->set_logger(nullptr);
     return 0;
 }
 
@@ -369,10 +371,9 @@ NB_MODULE(_core, m) {
     nb::class_<Client>(m, "Client")
         .def_prop_ro("is_closed", &Client::is_closed,
                      "Whether the connection is closed: the publisher has to reconnect.")
-        .def_prop_ro("remote", &Client::remote,
-                     "The IP address the connection actually reached.")
+        .def_prop_ro("remote", &Client::remote, "The IP address the connection actually reached.")
         .def_prop_ro("error", &Client::error, "Why the connection was closed, if by an error.")
-        .def("close", &Client::close, "Stop publishing and close the connection.")
+        .def("close", &Client::close, release_gil(), "Stop publishing and close the connection.")
         .def("wait_closed", &Client::await_close, nb::arg("timeout") = 0.0, release_gil(),
              "Wait until the connection is closed. Returns False on timeout.")
         .def(
@@ -398,15 +399,17 @@ NB_MODULE(_core, m) {
     m.def(
         "connect",
         [](std::string_view url, std::string_view key, bool verify_tls, double connect_timeout,
-           double command_timeout) {
-            return Client::publish(url, key,
-                                   make_options(verify_tls, connect_timeout, command_timeout));
+           double command_timeout, double send_timeout) {
+            return Client::publish(
+                url, key, make_options(verify_tls, connect_timeout, command_timeout, send_timeout));
         },
         nb::arg("url"), nb::arg("key"), nb::arg("verify_tls") = true,
-        nb::arg("connect_timeout") = 15.0, nb::arg("command_timeout") = 10.0, release_gil(),
+        nb::arg("connect_timeout") = 15.0, nb::arg("command_timeout") = 10.0,
+        nb::arg("send_timeout") = 15.0, release_gil(),
         "Connect to an RTMP(S) server and start publishing a stream.\n\n"
         "`url` is the RTMP application, e.g. `rtmps://dc4-1.rtmp.t.me/s/`; `key` is the stream "
-        "key. Raises RuntimeError if the server refuses the stream.");
+        "key. Raises RuntimeError if the server refuses the stream. A connection whose server "
+        "accepts no data for `send_timeout` seconds is closed.");
 
     nb::class_<FrameSink>(m, "FrameSink").doc() = "Receives the demuxed frames of a source.";
 
@@ -427,10 +430,13 @@ NB_MODULE(_core, m) {
             nb::arg("wait_video_ms") = 1000, nb::arg("expect_video") = false,
             "Paces demuxed frames to a live RTMP connection: keyframe gating, sequence "
             "headers, the onMetaData, and a bounded look-ahead.")
-        .def("attach", &Publisher::attach, nb::arg("client"),
-             "Attach a live connection (on every reconnect the timeline restarts).")
-        .def("detach", &Publisher::detach, "Detach the current connection.")
-        .def("stop", &Publisher::stop, "Stop the pacer thread for good.")
+        .def(
+            "attach",
+            [](Publisher &self, Client &client) { self.attach(client.shared_from_this()); },
+            nb::arg("client"), release_gil(),
+            "Attach a live connection (on every reconnect the timeline restarts).")
+        .def("detach", &Publisher::detach, release_gil(), "Detach the current connection.")
+        .def("stop", &Publisher::stop, release_gil(), "Stop the pacer thread for good.")
         .def("set_expect_video", &Publisher::set_expect_video, nb::arg("expect"),
              "Whether the source is expected to carry video.")
         .def(
@@ -454,32 +460,37 @@ NB_MODULE(_core, m) {
         .def(
             "set_logger",
             [](Publisher &self, nb::object logger) {
-                // The owned PyObject* is registered for GC traversal and
-                // released by tp_clear/stop.
-                Py_XDECREF(static_cast<PyObject *>(self.release_logger_py()));
                 if (logger.is_none()) {
-                    self.clear_logger();
+                    self.set_logger(nullptr);
                     return;
                 }
+                // One reference for the life of the logger. It may end in a
+                // thread without the GIL, or after the interpreter.
                 nb::callable callable = nb::borrow<nb::callable>(logger);
-                PyObject *object = callable.ptr();
-                Py_INCREF(object);
-                self.set_logger_object(object);
-                self.set_logger([callable](const std::string &message) {
+                PyObject *object = callable.release().ptr();
+                std::shared_ptr<PyObject> owned(object, [](PyObject *held) {
+                    if (!nb::is_alive())
+                        return;
                     nb::gil_scoped_acquire acquire;
-                    try {
-                        callable(message);
-                    } catch (...) {
-                        // A logging callback must never take the stream down.
-                    }
+                    Py_DECREF(held);
                 });
+                self.set_logger(
+                    [owned](const std::string &message) {
+                        nb::gil_scoped_acquire acquire;
+                        try {
+                            nb::handle(owned.get())(message);
+                        } catch (...) {
+                            // A logging callback must never take the stream down.
+                        }
+                    },
+                    object);
             },
             nb::arg("logger").none(),
             "logger(message: str), called with warnings about what the server will not "
             "accept; None clears it.")
         .def_prop_ro("warnings", &Publisher::warnings,
                      "How many warnings fired (0 in a clean, fully-publishable stream).")
-        .def("on_discontinuity", &Publisher::on_discontinuity,
+        .def("on_discontinuity", &Publisher::on_discontinuity, release_gil(),
              "Signal a discontinuity of the source: the timeline re-anchors.")
         .def_prop_ro("connected", &Publisher::connected, "Whether a live connection is attached.")
         .def_prop_ro(
@@ -496,6 +507,18 @@ NB_MODULE(_core, m) {
                      "How far the oldest queued frame is past its send time, in ms; "
                      "near zero is healthy, growth means the connection cannot keep up.")
         .def_prop_ro("frames_dropped", &Publisher::frames_dropped);
+
+    nb::class_<Relay, FrameSink>(m, "Relay")
+        .def(nb::init<Publisher &>(), nb::arg("publisher"), nb::keep_alive<1, 2>(),
+             "Joins the media a Player feeds into one stream timeline.")
+        .def("begin_pass", &Relay::begin_pass,
+             "The next frame starts another medium: it continues the stream timeline.")
+        .def("reset_position", &Relay::reset_position, "Measure the position from the next frame.")
+        .def("set_muted", &Relay::set_muted, nb::arg("muted"))
+        .def("hold", &Relay::hold, nb::arg("interval_ms"), release_gil(),
+             "Repeat the last keyframe; False when there is none yet.")
+        .def_prop_ro("position_ms", &Relay::position_ms)
+        .def_prop_ro("saw_media", &Relay::saw_media, "Whether this pass produced a frame.");
 
     nb::class_<CollectorSink, FrameSink> collector(m, "CollectorSink");
     collector.def(nb::init<>())
@@ -533,7 +556,7 @@ NB_MODULE(_core, m) {
             "Warnings about what the server will not accept.");
 
     nb::class_<Source>(m, "Source")
-        .def(nb::init<FrameSink &>(), nb::arg("sink"),
+        .def(nb::init<FrameSink &>(), nb::arg("sink"), nb::keep_alive<1, 2>(),
              "Demuxes a container stream (MPEG-TS, MP4 faststart/fragmented, MKV/WebM) and "
              "feeds its H.264/AAC frames to a sink (a Publisher or a CollectorSink), without "
              "transcoding.")
@@ -548,9 +571,8 @@ NB_MODULE(_core, m) {
             nb::arg("data"), nb::arg("offset"), release_gil(),
             "Feed MP4 media bytes located at an absolute file offset (after priming).")
         .def(
-            "prime",
-            [](Source &self, nb::bytes moov) { self.prime(as_view(moov)); }, nb::arg("moov"),
-            release_gil(),
+            "prime", [](Source &self, nb::bytes moov) { self.prime(as_view(moov)); },
+            nb::arg("moov"), release_gil(),
             "Prime the MP4 sample table from a moov box read elsewhere in the file.")
         .def("finish", &Source::finish, release_gil(), "Signal the end of the stream.")
         .def_prop_ro("saw_video", &Source::saw_video, "Whether a video track was seen.");

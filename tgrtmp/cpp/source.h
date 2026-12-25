@@ -170,6 +170,9 @@ class Source {
     }
 
     void route(DemuxFrame &&frame) {
+        // Before the first frame: audio that comes first has to know that it
+        // holds for a keyframe, or the stream starts as audio-only.
+        announce_video();
         switch (frame.kind) {
         case DemuxFrame::Kind::Video:
             if (!saw_video_)

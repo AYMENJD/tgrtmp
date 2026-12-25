@@ -39,12 +39,17 @@ class RtmpTestServer:
         ping=False,
         chunk_size=None,
         close_after_media=None,
+        stall_after_media=None,
     ):
         self.refuse_connect = refuse_connect
         self.refuse_publish = refuse_publish
         self.ping = ping
         self.chunk_size = chunk_size  # Announce a Set Chunk Size when set.
         self.close_after_media = close_after_media
+        self.stall_after_media = stall_after_media  # Stop reading, stay open.
+        self.stalled = threading.Event()
+        self.release = threading.Event()  # Lets a stalled session end.
+        self.sessions = []  # Where each connection starts in .media.
         self.commands = []  # Every command the client sent.
         self.media = []  # (type_id, timestamp, stream_id, payload).
         self.teardown = []  # FCUnpublish/deleteStream commands.
@@ -70,17 +75,29 @@ class RtmpTestServer:
         self._thread.start()
         return self
 
+    def drop(self):
+        """Kills the live connection, as a network failure would."""
+        sock = self._sock
+        if sock is not None:
+            sock.shutdown(socket.SHUT_RDWR)
+
     def __exit__(self, *exc):
+        self.release.set()
+
         # A serve thread still waiting in accept() only wakes when a
-        # connection arrives: dial our own port so a server no client ever
-        # reached does not stall the teardown on the join timeout.
-        if self.port is not None and self._sock is None:
+        # connection arrives: dial our own port so a server whose client left
+        # (or never came) does not stall the teardown on the join timeout.
+        if self.port is not None:
             try:
                 socket.create_connection(("127.0.0.1", self.port), timeout=1).close()
             except OSError:
                 pass
 
         if self._listener is not None:
+            try:
+                self._listener.shutdown(socket.SHUT_RDWR)  # Wakes accept().
+            except OSError:
+                pass
             try:
                 self._listener.close()
             except OSError:
@@ -260,7 +277,15 @@ class RtmpTestServer:
                     self._sock.close()
 
         parser.set_handler(on_message)
+        self.sessions.append(len(self.media))
         while True:
+            if (
+                self.stall_after_media is not None
+                and len(self.media) >= self.stall_after_media
+            ):
+                self.stalled.set()
+                self.release.wait()
+                return
             data = self._sock.recv(65536)
             if not data:
                 return

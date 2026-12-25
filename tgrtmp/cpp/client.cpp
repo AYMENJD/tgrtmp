@@ -1,5 +1,6 @@
 #include "client.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <random>
@@ -45,7 +46,7 @@ void startup_sockets() {
 using socket_t = int;
 constexpr socket_t kInvalidSocket = -1;
 void close_socket(socket_t fd) { ::close(fd); }
-[[maybe_unused]] int last_net_error() { return errno; }
+int last_net_error() { return errno; }
 void startup_sockets() {
     // Writes to a connection that the server already closed would raise
     // SIGPIPE and kill the process: ignore it and handle the errors instead.
@@ -57,15 +58,65 @@ void startup_sockets() {
 }
 #endif
 
-// Waits until the socket is writable, e.g. a non-blocking connect completing.
-// POSIX poll and Windows WSAPoll share the shape, not the flags.
-int wait_socket_writable(socket_t fd, int timeout_ms) {
+// What a non-blocking transfer answers instead of a byte count.
+constexpr int kEof = 0;
+constexpr int kFailed = -1;
+constexpr int kWantRead = -2;
+constexpr int kWantWrite = -3;
+
+// How often a wait looks at the closed flag and the deadlines.
+constexpr int64_t kPollTickMs = 100;
+// How long close() may spend on the teardown notices.
+constexpr int64_t kCloseGraceMs = 1000;
+
+using Clock = std::chrono::steady_clock;
+
+int64_t clock_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch())
+        .count();
+}
+
+Clock::time_point deadline_in(double seconds) {
+    return Clock::now() + std::chrono::milliseconds(static_cast<int64_t>(seconds * 1000.0));
+}
+
+int64_t ms_until(Clock::time_point deadline) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
+}
+
+// Waits until the socket is readable or writable (or broken: the transfer
+// that follows reports it). POSIX poll and Windows WSAPoll share the shape,
+// not the flags. A signal is not a timeout.
+bool wait_socket(socket_t fd, bool readable, int64_t timeout_ms) {
+    const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (true) {
+        const int left = static_cast<int>(std::max<int64_t>(0, ms_until(deadline)));
 #ifdef _WIN32
-    pollfd pfd{fd, POLLWRNORM, 0};
-    return WSAPoll(&pfd, 1, timeout_ms);
+        pollfd pfd{fd, static_cast<SHORT>(readable ? POLLRDNORM : POLLWRNORM), 0};
+        return WSAPoll(&pfd, 1, left) > 0;
 #else
-    pollfd pfd{fd, POLLOUT, 0};
-    return ::poll(&pfd, 1, timeout_ms);
+        pollfd pfd{fd, static_cast<short>(readable ? POLLIN : POLLOUT), 0};
+        const int rc = ::poll(&pfd, 1, left);
+        if (rc < 0 && errno == EINTR)
+            continue;
+        return rc > 0;
+#endif
+    }
+}
+
+bool would_block(int error) {
+#ifdef _WIN32
+    return error == WSAEWOULDBLOCK;
+#else
+    return error == EAGAIN || error == EWOULDBLOCK;
+#endif
+}
+
+bool interrupted(int error) {
+#ifdef _WIN32
+    return error == WSAEINTR;
+#else
+    return error == EINTR;
 #endif
 }
 
@@ -158,8 +209,16 @@ bool Client::await_close(double timeout_s) {
 }
 
 void Client::fail(const std::string &error) {
-    if (closed_.load(std::memory_order_acquire))
-        return;
+    {
+        // Exactly one failure wins, and a waiter in await_close() can not
+        // miss the change between its check and its wait.
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (closed_.load(std::memory_order_acquire))
+            return;
+        error_ = error;
+        closed_.store(true, std::memory_order_release);
+    }
+    closed_cv_.notify_all();
     if (FILE *log = wire_log()) {
         fprintf(log, "%lld CLOSE error=%s\n",
                 (long long)(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -168,11 +227,6 @@ void Client::fail(const std::string &error) {
                 error.c_str());
         fflush(log);
     }
-    {
-        std::lock_guard<std::mutex> lock(state_mutex_);
-        error_ = error;
-    }
-    closed_.store(true, std::memory_order_release);
     if (fd_ != kInvalidSocket) {
 #ifdef _WIN32
         ::shutdown(fd_, SD_BOTH);
@@ -205,7 +259,6 @@ void Client::fail(const std::string &error) {
         }
         publish_cv_.notify_all();
     }
-    closed_cv_.notify_all();
 }
 
 void Client::close() {
@@ -213,7 +266,10 @@ void Client::close() {
         return;
     if (stream_id_ != 0) {
         // Best-effort teardown notices; the reference client sends them on the
-        // command chunk stream (stream id 0), not the media stream.
+        // command chunk stream (stream id 0), not the media stream. A send
+        // stuck on a peer that stopped reading gives up at the deadline.
+        int64_t expected = 0;
+        close_deadline_ms_.compare_exchange_strong(expected, clock_ms() + kCloseGraceMs);
         try {
             call("FCUnpublish", {amf0::null_value(), amf0::string(key_)}, 0, /*notify=*/true);
             call("deleteStream", {amf0::null_value(), amf0::number(stream_id_)}, 0,
@@ -226,7 +282,7 @@ void Client::close() {
 
 namespace {
 
-// Resolve + connect with a timeout; returns a blocking socket.
+// Resolve + connect with a timeout; returns a non-blocking socket.
 socket_t connect_tcp(const std::string &host, uint16_t port, double timeout_s,
                      std::string &remote_ip) {
     addrinfo hints{};
@@ -263,8 +319,7 @@ socket_t connect_tcp(const std::string &host, uint16_t port, double timeout_s,
                 close_socket(fd);
                 continue;
             }
-            int timeout = static_cast<int>(timeout_s * 1000);
-            if (wait_socket_writable(fd, timeout) != 1) {
+            if (!wait_socket(fd, /*readable=*/false, static_cast<int64_t>(timeout_s * 1000))) {
                 error = "Timed out connecting to the RTMP server";
                 close_socket(fd);
                 continue;
@@ -281,13 +336,10 @@ socket_t connect_tcp(const std::string &host, uint16_t port, double timeout_s,
             }
         }
 #ifdef _WIN32
-        u_long blocking = 0;
-        ::ioctlsocket(fd, FIONBIO, &blocking);
         int no_delay = 1;
         ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char *>(&no_delay),
                      sizeof(no_delay));
 #else
-        ::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
         int no_delay = 1;
         ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &no_delay, sizeof(no_delay));
 #endif
@@ -307,11 +359,11 @@ socket_t connect_tcp(const std::string &host, uint16_t port, double timeout_s,
 
 } // namespace
 
-std::unique_ptr<Client> Client::publish(std::string_view url, std::string_view key,
+std::shared_ptr<Client> Client::publish(std::string_view url, std::string_view key,
                                         const Options &options) {
     startup_sockets();
 
-    auto client = std::unique_ptr<Client>(new Client);
+    auto client = std::shared_ptr<Client>(new Client);
     client->options_ = options;
     client->key_ = std::string(key);
 
@@ -350,6 +402,9 @@ std::unique_ptr<Client> Client::publish(std::string_view url, std::string_view k
 
     client->fd_ = connect_tcp(client->host_, client->port_, options.connect_timeout_s,
                               client->remote_);
+    // The TLS and RTMP handshakes share one more connect timeout: a server
+    // that accepts and then says nothing must not hang the caller.
+    const auto deadline = deadline_in(options.connect_timeout_s);
     if (client->tls_) {
         SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
         if (!ctx)
@@ -362,19 +417,16 @@ std::unique_ptr<Client> Client::publish(std::string_view url, std::string_view k
         SSL_set_fd(ssl, client->fd_);
         SSL_set_tlsext_host_name(ssl, client->host_.c_str());
         SSL_set_verify(ssl, options.verify_tls ? SSL_VERIFY_PEER : SSL_VERIFY_NONE, nullptr);
-        if (SSL_connect(ssl) != 1) {
-            unsigned long code = ERR_get_error();
-            char buffer[256];
-            ERR_error_string_n(code, buffer, sizeof(buffer));
-            throw std::runtime_error(
-                std::string("The TLS handshake with the RTMP server failed: ") + buffer);
-        }
+        // Lets a send report the progress it made on a slow connection; the
+        // records are cut the same way.
+        SSL_set_mode(ssl, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+        client->tls_connect_(deadline);
         if (options.verify_tls && SSL_get_verify_result(ssl) != X509_V_OK) {
             throw std::runtime_error("The certificate of the RTMP server could not be verified");
         }
     }
 
-    client->handshake_();
+    client->handshake_(deadline);
 
     // Stream the parser to the message dispatcher. The handler borrows the
     // client; both live and die together (the parser is a member).
@@ -425,7 +477,28 @@ std::unique_ptr<Client> Client::publish(std::string_view url, std::string_view k
     return client;
 }
 
-void Client::handshake_() {
+void Client::tls_connect_(Clock::time_point deadline) {
+    SSL *ssl = static_cast<SSL *>(ssl_);
+    while (true) {
+        ERR_clear_error();
+        const int rc = SSL_connect(ssl);
+        if (rc == 1)
+            return;
+        const int error = SSL_get_error(ssl, rc);
+        if (error == SSL_ERROR_WANT_READ || error == SSL_ERROR_WANT_WRITE) {
+            const int64_t left = ms_until(deadline);
+            if (left > 0 && wait_socket(fd_, error == SSL_ERROR_WANT_READ, left))
+                continue;
+            throw std::runtime_error("Timed out in the TLS handshake with the RTMP server");
+        }
+        char buffer[256];
+        ERR_error_string_n(ERR_get_error(), buffer, sizeof(buffer));
+        throw std::runtime_error(std::string("The TLS handshake with the RTMP server failed: ") +
+                                 buffer);
+    }
+}
+
+void Client::handshake_(Clock::time_point deadline) {
     // The simple handshake: C0+C1, S0+S1+S2, C2 (RTMP spec §5.2).
     std::string c0c1;
     c0c1.reserve(1537);
@@ -444,20 +517,11 @@ void Client::handshake_() {
     response.reserve(3073);
     while (response.size() < 3073) {
         char buffer[65536];
-        int got;
-        if (ssl_) {
-            got = SSL_read(static_cast<SSL *>(ssl_), buffer, static_cast<int>(sizeof(buffer)));
-            if (got <= 0) {
-                throw std::runtime_error(
-                    "The RTMP server closed the connection during the handshake");
-            }
-        } else {
-            got = static_cast<int>(::recv(fd_, buffer, sizeof(buffer), 0));
-            if (got <= 0) {
-                throw std::runtime_error(
-                    "The RTMP server closed the connection during the handshake");
-            }
-        }
+        const int got = read_wait(buffer, sizeof(buffer), deadline);
+        if (got == kWantRead)
+            throw std::runtime_error("Timed out in the handshake with the RTMP server");
+        if (got <= 0)
+            throw std::runtime_error("The RTMP server closed the connection during the handshake");
         response.append(buffer, static_cast<size_t>(got));
     }
     if (static_cast<unsigned char>(response[0]) != 0x03) {
@@ -470,32 +534,111 @@ void Client::handshake_() {
     parser_.feed(std::string_view(response).substr(1 + 1536 * 2));
 }
 
-void Client::write_all(std::string_view data) {
-    size_t sent = 0;
-    while (sent < data.size()) {
-        int got;
-        if (ssl_) {
-            got = SSL_write(static_cast<SSL *>(ssl_), data.data() + sent,
-                            static_cast<int>(data.size() - sent));
-            if (got <= 0) {
-                int error = SSL_get_error(static_cast<SSL *>(ssl_), got);
-                fail("The RTMP connection failed while writing (TLS error " +
-                     std::to_string(error) + ")");
-                throw std::runtime_error("The RTMP connection failed while writing");
-            }
-        } else {
-#ifdef _WIN32
-            got = ::send(fd_, data.data() + sent, static_cast<int>(data.size() - sent), 0);
-#else
-            got =
-                static_cast<int>(::send(fd_, data.data() + sent, data.size() - sent, MSG_NOSIGNAL));
-#endif
-            if (got <= 0) {
-                fail(net_error_string("The RTMP connection failed while writing"));
-                throw std::runtime_error("The RTMP connection failed while writing");
-            }
+int Client::try_read(char *buffer, size_t length) {
+    if (ssl_) {
+        std::lock_guard<std::mutex> lock(ssl_mutex_);
+        ERR_clear_error();
+        const int got = SSL_read(static_cast<SSL *>(ssl_), buffer, static_cast<int>(length));
+        if (got > 0)
+            return got;
+        switch (SSL_get_error(static_cast<SSL *>(ssl_), got)) {
+        case SSL_ERROR_WANT_READ:
+            return kWantRead;
+        case SSL_ERROR_WANT_WRITE:
+            return kWantWrite;
+        case SSL_ERROR_ZERO_RETURN:
+            return kEof;
+        default:
+            return kFailed;
         }
-        sent += static_cast<size_t>(got);
+    }
+    while (true) {
+#ifdef _WIN32
+        const int got = ::recv(fd_, buffer, static_cast<int>(length), 0);
+#else
+        const int got = static_cast<int>(::recv(fd_, buffer, length, 0));
+#endif
+        if (got >= 0)
+            return got;
+        const int error = last_net_error();
+        if (interrupted(error))
+            continue;
+        return would_block(error) ? kWantRead : kFailed;
+    }
+}
+
+int Client::try_write(const char *data, size_t length) {
+    if (ssl_) {
+        std::lock_guard<std::mutex> lock(ssl_mutex_);
+        ERR_clear_error();
+        const int got = SSL_write(static_cast<SSL *>(ssl_), data, static_cast<int>(length));
+        if (got > 0)
+            return got;
+        switch (SSL_get_error(static_cast<SSL *>(ssl_), got)) {
+        case SSL_ERROR_WANT_READ:
+            return kWantRead;
+        case SSL_ERROR_WANT_WRITE:
+            return kWantWrite;
+        default:
+            return kFailed;
+        }
+    }
+    while (true) {
+#ifdef _WIN32
+        const int got = ::send(fd_, data, static_cast<int>(length), 0);
+#else
+        const int got = static_cast<int>(::send(fd_, data, length, MSG_NOSIGNAL));
+#endif
+        if (got > 0)
+            return got;
+        const int error = last_net_error();
+        if (interrupted(error))
+            continue;
+        return would_block(error) ? kWantWrite : kFailed;
+    }
+}
+
+int Client::read_wait(char *buffer, size_t length, Clock::time_point deadline) {
+    while (true) {
+        const int got = try_read(buffer, length);
+        if (got >= 0 || got == kFailed)
+            return got;
+        const int64_t left = ms_until(deadline);
+        if (left <= 0)
+            return kWantRead; // Timed out.
+        wait_socket(fd_, got == kWantRead, left);
+    }
+}
+
+void Client::write_all(std::string_view data) {
+    const auto timeout =
+        std::chrono::milliseconds(static_cast<int64_t>(options_.send_timeout_s * 1000.0));
+    auto progress = Clock::now();
+    while (!data.empty()) {
+        if (closed_.load(std::memory_order_acquire))
+            throw std::runtime_error("The RTMP connection is closed");
+        const int got = try_write(data.data(), data.size());
+        if (got > 0) {
+            data.remove_prefix(static_cast<size_t>(got));
+            progress = Clock::now();
+            continue;
+        }
+        if (got == kFailed) {
+            fail(ssl_ ? "The RTMP connection failed while writing (TLS error)"
+                      : net_error_string("The RTMP connection failed while writing"));
+            throw std::runtime_error("The RTMP connection failed while writing");
+        }
+        const int64_t closing = close_deadline_ms_.load(std::memory_order_acquire);
+        if (closing != 0 && clock_ms() >= closing) {
+            fail("");
+            throw std::runtime_error("The RTMP connection is closed");
+        }
+        const int64_t left = ms_until(progress + timeout);
+        if (left <= 0) {
+            fail("The RTMP server stopped reading the stream");
+            throw std::runtime_error("The RTMP server stopped reading the stream");
+        }
+        wait_socket(fd_, got == kWantRead, std::min(left, kPollTickMs));
     }
 }
 
@@ -577,20 +720,15 @@ void Client::run_reader() {
 
 bool Client::read_some() {
     char buffer[65536];
-    int got;
-    if (ssl_) {
-        got = SSL_read(static_cast<SSL *>(ssl_), buffer, static_cast<int>(sizeof(buffer)));
-        if (got <= 0) {
-            int error = SSL_get_error(static_cast<SSL *>(ssl_), got);
-            if (error == SSL_ERROR_ZERO_RETURN)
-                return false;
-            throw std::runtime_error("The RTMP server closed the connection");
-        }
-    } else {
-        got = static_cast<int>(::recv(fd_, buffer, sizeof(buffer), 0));
-        if (got <= 0)
+    int got = kWantRead;
+    while (got == kWantRead) {
+        // A close shuts the socket down, which ends the wait at once.
+        if (closed_.load(std::memory_order_acquire))
             return false;
+        got = read_wait(buffer, sizeof(buffer), Clock::now() + std::chrono::seconds(5));
     }
+    if (got <= 0)
+        return false;
     bytes_received_ += static_cast<uint64_t>(got);
     parser_.feed(std::string_view(buffer, static_cast<size_t>(got)));
     return true;

@@ -1,6 +1,6 @@
 # Reconnecting
 
-Drops are normal. tgrtmp reconnects with exponential backoff (1 s doubling to 30 s) and resumes the source from where it was.
+Drops are normal. tgrtmp reconnects with exponential backoff (1 s doubling to 30 s) and resumes the source from where it was. A connection that stayed up longer than `max_reconnect_delay` starts over from the first wait.
 
 ## Know when it happens
 
@@ -28,6 +28,7 @@ player = tgrtmp.publish(
     reconnect_delay=1.0,       # first wait
     max_reconnect_delay=30.0,  # cap
     connect_timeout=15.0,
+    send_timeout=15.0,         # a server that accepts no data for this long is gone
 )
 ```
 

@@ -17,15 +17,16 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 #include "client.h"
 #include "sink.h"
-
-#include <functional>
 
 namespace tgrtmp {
 
@@ -57,8 +58,9 @@ class Publisher : public FrameSink {
     Publisher &operator=(const Publisher &) = delete;
 
     // Attach a live connection: resets the timeline (each connection starts a
-    // fresh one, with its own sequence headers) and wakes the sender.
-    void attach(Client &client);
+    // fresh one, with its own sequence headers) and wakes the sender. The
+    // connection is kept alive while it is attached or sending.
+    void attach(std::shared_ptr<Client> client);
     // Detach the current connection, if any: the sender parks until the next
     // attach. Called when a connection drops or the publisher is shutting
     // down.
@@ -93,7 +95,10 @@ class Publisher : public FrameSink {
         std::lock_guard<std::mutex> lock(mutex_);
         options_.expect_video = true;
     }
-    void on_warn(std::string_view message) override { warn(message); }
+    void on_warn(std::string_view message) override {
+        warn(message);
+        flush_warnings(); // A source of unsupported tracks may never feed.
+    }
 
     void set_expect_video(bool expect) {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -108,30 +113,15 @@ class Publisher : public FrameSink {
     int64_t av_skew_ms() const;
 
     // Warnings for conditions the server will not accept (dropped tracks,
-    // unsupported codecs, aspect ratio...). Set before feeding; called from
-    // the feeding thread and must not throw.
-    void set_logger(std::function<void(const std::string &)> logger) {
-        logger_ = std::move(logger);
-    }
-
-    // The Python callable behind logger_, held as an opaque owned pointer so
-    // this header stays Python-free; the bindings traverse it for the
-    // garbage collector and release it in tp_clear/stop.
-    void set_logger_object(void *object) { logger_obj_ = object; }
-    void *logger_object() const { return logger_obj_; }
-    // Detaches the owned Python object (returned for the caller to DECREF
-    // under the GIL) and stops logging.
-    void *release_logger_py() {
-        void *object = logger_obj_;
-        logger_obj_ = nullptr;
-        logger_ = nullptr;
-        return object;
-    }
-    void clear_logger() {
-        std::lock_guard<std::mutex> lock(warn_mutex_);
-        pending_warnings_.clear();
-        logger_ = nullptr;
-    }
+    // unsupported codecs, aspect ratio...). Called from the feeding thread
+    // and must not throw; an empty logger clears it.
+    //
+    // `object` is the Python callable the logger owns, as an opaque borrowed
+    // pointer that keeps this header Python-free: the bindings show it to the
+    // garbage collector for as long as the logger is installed.
+    using Logger = std::function<void(const std::string &)>;
+    void set_logger(Logger logger, void *object = nullptr);
+    void *logger_object() const { return logger_obj_.load(std::memory_order_acquire); }
 
     uint64_t warnings() const { return warnings_.load(std::memory_order_relaxed); }
 
@@ -173,13 +163,17 @@ class Publisher : public FrameSink {
     void run_sender();
     // The wall clock due time of a media timestamp of a track, anchored to
     // the connection's timeline (the reference implementation's timestamp()).
-    int64_t anchor_due(Anchor &anchor, int64_t media_ms);
+    int64_t anchor_due(bool video, int64_t media_ms);
+    // The timestamp the message due then carries, relative to the epoch.
+    uint32_t stream_timestamp(int64_t due) const;
+    void queue_metadata(std::string metadata);
+    // Queues a frame, waking the sender if it is the next one it waits for.
+    void enqueue(std::deque<Frame> &queue, Frame &&frame);
     int64_t steady_ms() const;
     void reset_timeline();
     void clear_queues();
     // Blocks the feeder while the pacer runs ahead of the wall clock.
     void throttle_locked(std::unique_lock<std::mutex> &lock);
-    void wake_sender();
     // Surfaces a condition the server will not accept; counts it. The
     // logger runs at flush_warnings(), outside any publisher lock, so a
     // callback may safely touch the publisher.
@@ -187,7 +181,7 @@ class Publisher : public FrameSink {
     void flush_warnings();
 
     Options options_;
-    Client *client_ = nullptr;
+    std::shared_ptr<Client> client_;
 
     mutable std::mutex mutex_;
     std::condition_variable sender_cv_;
@@ -201,14 +195,15 @@ class Publisher : public FrameSink {
     std::string avc_config_, aac_config_, metadata_;
     bool sent_keyframe_ = false;
     bool keyframe_seen_ = false; // The first keyframe with a config arrived.
+    bool avc_header_lost_ = false; // Dropped unsent: the next keyframe repeats it.
     int64_t awaiting_video_since_ = 0;
     int64_t last_video_dts_ = -1;
     uint32_t last_sent_video_ts_ = 0, last_sent_audio_ts_ = 0; // Stream clamps.
 
-    std::function<void(const std::string &)> logger_;
-    void *logger_obj_ = nullptr; // Owned PyObject* of the logger callable.
     std::atomic<uint64_t> warnings_{0};
-    std::mutex warn_mutex_;
+    std::mutex warn_mutex_; // Guards the logger and the pending warnings.
+    std::shared_ptr<const Logger> logger_;
+    std::atomic<void *> logger_obj_{nullptr};
     std::vector<std::string> pending_warnings_;
     bool audio_publishable_ = true;  // The ASC parses (or no audio yet).
     std::string warned_aspect_dims_; // The dimensions already warned about.
@@ -221,6 +216,10 @@ class Publisher : public FrameSink {
     // The paced send queues, drained by the sender thread (FIFO; the due
     // times of each queue are monotonic within a timeline).
     std::deque<Frame> audio_queue_, video_queue_;
+    // The onMetaData waiting for the sender: it goes ahead of every queued
+    // frame, and no discontinuity drops it.
+    std::deque<std::string> metadata_queue_;
+    bool sending_ = false; // The sender holds a message it took off a queue.
 
     std::atomic<uint64_t> frames_sent_{0}, video_frames_sent_{0}, bytes_sent_{0},
         frames_dropped_{0};

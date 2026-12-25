@@ -2,8 +2,7 @@ import os
 import time
 from urllib.parse import urlsplit
 
-from ._core import CollectorSink, connect, openssl_version
-from ._core import Publisher as _Publisher
+from ._core import CollectorSink, Publisher, connect, openssl_version
 from ._core import Source as _Source
 from ._version import __version__
 
@@ -20,8 +19,10 @@ _MOOV_CAP = 256 * 1024 * 1024
 
 def _tail_moov(handle):
     """Walk the top-level MP4 box headers with seeks; return (moov_bytes,
-    moov_offset) when the index sits at the tail, else None. A non-MP4 or a
-    non-seekable handle returns None."""
+    moov_offset) when the index comes after the media, else None. A non-MP4
+    or a non-seekable handle returns None. Moves the handle."""
+    media_seen = False
+
     try:
         handle.seek(0)
 
@@ -57,8 +58,11 @@ def _tail_moov(handle):
             if box_size < header_len or pos + box_size > size:
                 return None
 
-            if box_type == b"moov":
-                if box_size > _MOOV_CAP:
+            if box_type == b"mdat":
+                media_seen = True
+
+            elif box_type == b"moov":
+                if not media_seen or box_size > _MOOV_CAP:
                     return None
 
                 handle.seek(pos)
@@ -71,10 +75,28 @@ def _tail_moov(handle):
 
             pos += box_size
 
-    except (OSError, ValueError):
+    except (OSError, ValueError, AttributeError):
         return None
 
     return None
+
+
+def _trailing_index(handle, head):
+    """The index of an MP4 that carries it at the end, looked up when `head`,
+    its first chunk, was just read; else None, with the handle back where it
+    was. Playing such a file to its end first would keep the stream silent
+    for as long as reading it takes."""
+    if head[4:8] != b"ftyp":
+        return None
+
+    try:
+        at = handle.tell()
+        found = _tail_moov(handle)
+        handle.seek(at)
+    except (OSError, ValueError, AttributeError):
+        return None
+
+    return found and found[0]
 
 
 # How much of a source the probe reads before concluding: container headers
@@ -201,29 +223,6 @@ class SourceError(RuntimeError):
     reconnecting cannot help, so :func:`stream` propagates it."""
 
 
-class Publisher(_Publisher):
-    """A :class:`Publisher` that keeps its attached client alive."""
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self._client = None
-
-    def attach(self, client):
-        self._client = client
-
-        super().attach(client)
-
-    def detach(self):
-        self._client = None
-
-        super().detach()
-
-    def stop(self):
-        self._client = None
-
-        super().stop()
-
-
 def _read_chunks(source, size=65536):
     # A file-like object, an iterable of bytes, or a zero-argument callable
     # returning bytes until it returns b"" or None.
@@ -256,6 +255,39 @@ def _read_chunks(source, size=65536):
     yield from iterator
 
 
+def _feed(src, source):
+    """Feeds a whole source, pausing after every chunk: what drives this
+    decides whether to go on, and continues where it stopped."""
+    chunks = _read_chunks(source)
+    head = next(chunks, b"")
+    index = _trailing_index(source, head)
+
+    if head:
+        src.feed(head)
+
+        yield
+
+    if index is not None:
+        # The index first, then the media against its absolute offsets.
+        src.prime(index)
+        source.seek(0)
+        offset = 0
+
+        for chunk in _read_chunks(source):
+            src.feed_at(chunk, offset)
+            offset += len(chunk)
+
+            yield
+
+    else:
+        for chunk in chunks:
+            src.feed(chunk)
+
+            yield
+
+    src.finish()
+
+
 def stream(
     source,
     url,
@@ -267,6 +299,7 @@ def stream(
     reconnect_delay=1.0,
     max_reconnect_delay=30.0,
     lookahead_ms=1000,
+    send_timeout=15.0,
     stop=None,
     log=None,
 ):
@@ -276,6 +309,8 @@ def stream(
         stream handle), an iterable of byte chunks, or a callable returning
         chunks until ``b""``.
     :param url: The RTMP application, e.g. ``rtmps://dc4-1.rtmp.t.me/s/``.
+    :param send_timeout: Seconds the server may accept no data before the
+        connection counts as dropped.
     :param stop: An optional zero-argument callable; when it returns True the
         publishing stops.
     :param log: An optional ``callable(message: str)`` for connection notices.
@@ -305,9 +340,12 @@ def stream(
 
     log(_versions_message())
 
+    # One demuxer for the whole source: a drop costs the connection, not the
+    # place in a file, nor the headers of a container sent only once.
+    feed = _feed(_Source(publisher), source)
+
     try:
         while stop is None or not stop():
-            src = None
             client = None
 
             try:
@@ -319,63 +357,34 @@ def stream(
                     verify_tls=verify_tls,
                     connect_timeout=connect_timeout,
                     command_timeout=command_timeout,
+                    send_timeout=send_timeout,
                 )
 
-                elapsed_ms = (time.monotonic() - started) * 1000.0
+                connected = time.monotonic()
+                elapsed_ms = (connected - started) * 1000.0
 
                 publisher.attach(client)
 
                 log(_connected_message(url, client.remote, elapsed_ms))
-                delay = reconnect_delay
 
-                src = _Source(publisher)
+                while True:
+                    if stop is not None and stop():
+                        return publisher
 
-                # A broken source is permanent: its errors propagate instead
-                # of triggering a reconnect.
-                try:
-                    for chunk in _read_chunks(source):
-                        if stop is not None and stop():
-                            return publisher
-
-                        src.feed(chunk)
-
-                    src.finish()
-                except RuntimeError as error:
                     if client.is_closed:
-                        raise ConnectionError(str(error)) from error
+                        raise ConnectionError("the server closed the connection")
 
-                    raise SourceError(str(error)) from error
+                    # A broken source is permanent: its errors propagate
+                    # instead of triggering a reconnect.
+                    try:
+                        next(feed)
+                    except StopIteration:
+                        break
+                    except RuntimeError as error:
+                        raise SourceError(str(error)) from error
 
-                # EOF without a single frame is a broken source (an MP4 whose
-                # moov index is not faststart reads exactly like this): say so
+                # EOF without a single frame is a broken source: say so
                 # instead of returning a silent zero-frame publish.
-                if publisher.frames_sent == 0:
-                    # A progressive MP4 whose moov sits at the tail streams
-                    # blind to EOF: read the index, prime the demuxer, and
-                    # replay the media against absolute offsets.
-                    found = _tail_moov(source)
-
-                    if found is not None:
-                        try:
-                            src.prime(found[0])
-                            source.seek(0)
-
-                            pos = 0
-
-                            for chunk in _read_chunks(source):
-                                if stop is not None and stop():
-                                    return publisher
-
-                                src.feed_at(chunk, pos)
-                                pos += len(chunk)
-
-                            src.finish()
-                        except RuntimeError as error:
-                            if client.is_closed:
-                                raise ConnectionError(str(error)) from error
-
-                            raise SourceError(str(error)) from error
-
                 if publisher.frames_sent == 0:
                     raise SourceError(ZERO_MEDIA)
 
@@ -392,6 +401,14 @@ def stream(
                 raise
 
             except (RuntimeError, ConnectionError, OSError) as error:
+                # Drops far apart are unrelated: only a server that keeps
+                # refusing earns the longer delays.
+                if (
+                    client is not None
+                    and time.monotonic() - connected >= max_reconnect_delay
+                ):
+                    delay = reconnect_delay
+
                 if stop is not None and stop():
                     return publisher
 

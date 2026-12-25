@@ -1,12 +1,20 @@
 #include "publisher.h"
 
+#include <algorithm>
 #include <chrono>
-#include <cmath>
 
 #include "flv.h"
 #include "h264.h"
 
 namespace tgrtmp {
+
+namespace {
+
+// A source further ahead than this (past the look-ahead) is not waited for:
+// Telegram's server drops a publisher that stays silent for 10 seconds.
+constexpr int64_t MAX_SILENCE_MS = 8000;
+
+} // namespace
 
 Publisher::Publisher(Options options) : options_(options) {
     running_.store(true, std::memory_order_release);
@@ -21,7 +29,7 @@ void Publisher::stop() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         stopping_ = true;
-        client_ = nullptr;
+        client_.reset();
         generation_++;
         clear_queues();
     }
@@ -29,11 +37,9 @@ void Publisher::stop() {
     feed_cv_.notify_all();
     if (sender_.joinable())
         sender_.join();
-    // Drop the logger function; the owned logger PyObject* stays until
-    // tp_clear or the next set_logger (both run under the GIL).
-    std::lock_guard<std::mutex> lock(warn_mutex_);
-    pending_warnings_.clear();
-    logger_ = nullptr;
+    // Nothing logs anymore. The logger often refers back to the owner of
+    // this publisher: letting go of it here breaks that cycle.
+    set_logger(nullptr);
 }
 
 int64_t Publisher::steady_ms() const {
@@ -50,19 +56,37 @@ void Publisher::warn(std::string_view message) {
     }
 }
 
-void Publisher::flush_warnings() {
-    if (!logger_) {
-        std::lock_guard<std::mutex> lock(warn_mutex_);
-        pending_warnings_.clear();
-        return;
-    }
-    std::vector<std::string> pending;
+void Publisher::set_logger(Logger logger, void *object) {
+    std::shared_ptr<const Logger> next;
+    if (logger)
+        next = std::make_shared<const Logger>(std::move(logger));
+    else
+        object = nullptr;
     {
         std::lock_guard<std::mutex> lock(warn_mutex_);
-        pending.swap(pending_warnings_);
+        logger_obj_.store(object, std::memory_order_release);
+        logger_.swap(next);
+        if (!logger_)
+            pending_warnings_.clear();
     }
+    // The previous logger dies here, outside the lock: releasing its Python
+    // callable may run any code.
+}
+
+void Publisher::flush_warnings() {
+    std::vector<std::string> pending;
+    std::shared_ptr<const Logger> logger; // Outlives a concurrent set_logger.
+    {
+        std::lock_guard<std::mutex> lock(warn_mutex_);
+        if (pending_warnings_.empty())
+            return;
+        pending.swap(pending_warnings_);
+        logger = logger_;
+    }
+    if (!logger)
+        return;
     for (const std::string &message : pending)
-        logger_(message);
+        (*logger)(message);
 }
 
 bool Publisher::drain(double timeout_s) {
@@ -71,7 +95,7 @@ bool Publisher::drain(double timeout_s) {
     while (running_.load(std::memory_order_acquire)) {
         if (client_ == nullptr)
             return false;
-        if (audio_queue_.empty() && video_queue_.empty())
+        if (audio_queue_.empty() && video_queue_.empty() && metadata_queue_.empty() && !sending_)
             return true;
         int64_t now = steady_ms();
         if (now >= deadline)
@@ -107,8 +131,9 @@ void Publisher::reset_timeline() {
     metadata_.clear();
     sent_keyframe_ = false;
     keyframe_seen_ = false;
+    avc_header_lost_ = false;
     awaiting_video_since_ = 0;
-    last_video_dts_ = -1;
+    last_video_dts_ = INT64_MIN;
     last_sent_video_ts_ = last_sent_audio_ts_ = 0;
     audio_publishable_ = true;
     warned_aspect_dims_.clear();
@@ -122,12 +147,13 @@ void Publisher::clear_queues() {
     video_queue_.clear();
 }
 
-void Publisher::attach(Client &client) {
+void Publisher::attach(std::shared_ptr<Client> client) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        client_ = &client;
+        client_.swap(client); // The previous one is released outside the lock.
         reset_timeline();
         clear_queues();
+        metadata_queue_.clear();
         generation_++;
     }
     feed_cv_.notify_all();
@@ -135,10 +161,12 @@ void Publisher::attach(Client &client) {
 }
 
 void Publisher::detach() {
+    std::shared_ptr<Client> released; // Destroyed outside the lock.
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        client_ = nullptr;
+        client_.swap(released);
         clear_queues();
+        metadata_queue_.clear();
         generation_++;
     }
     feed_cv_.notify_all();
@@ -167,8 +195,21 @@ void Publisher::on_discontinuity() {
             return;
         last_discontinuity_ms_ = now;
         audio_anchor_ = video_anchor_ = Anchor{};
+        // A sequence header that never left is not part of the decoder state
+        // yet. The next frames bring it again: without it the server gets
+        // video it can not decode, and keeps the audio only.
+        for (const Frame &frame : video_queue_) {
+            if (frame.sequence_header) {
+                avc_header_lost_ = true;
+                sent_keyframe_ = false;
+            }
+        }
+        for (const Frame &frame : audio_queue_) {
+            if (frame.sequence_header)
+                aac_config_.clear();
+        }
         clear_queues();
-        last_video_dts_ = -1;
+        last_video_dts_ = INT64_MIN;
         generation_++;
     }
     feed_cv_.notify_all();
@@ -194,36 +235,63 @@ int64_t Publisher::backlog_ms() {
     return std::max<int64_t>(0, now - oldest);
 }
 
-int64_t Publisher::anchor_due(Anchor &anchor, int64_t media_ms) {
+int64_t Publisher::anchor_due(bool video, int64_t media_ms) {
     // Each track is paced by the clock of its source, anchored to the wall
     // clock from its first frame, as the reference implementation does.
     // Returns the ABSOLUTE wall clock time at which the frame is due; the
     // message timestamp it carries is relative to the connection epoch.
     //
-    // Re-anchoring happens only when the media falls BEHIND the wall clock by
+    // Re-anchoring happens when the media falls BEHIND the wall clock by
     // more than max_drift_ms (a pause or a gap; the case the reference
     // handles). A source that runs AHEAD of the wall clock (a live stream's
     // backfill bursts, which the reference's file player never produces)
     // keeps its future dues instead: the pacer holds the frames and the
     // look-ahead throttle slows the feeder, so the stream stays at real time
-    // and the timestamps never burst or repeat.
-    int64_t now = steady_ms();
-    if (anchor.wall != 0) {
-        double media =
-            static_cast<double>(anchor.wall) + static_cast<double>(media_ms - anchor.media);
-        if (media >= static_cast<double>(now) - static_cast<double>(options_.max_drift_ms)) {
-            return static_cast<int64_t>(media);
+    // and the timestamps never burst or repeat. The throttle also bounds how
+    // far ahead that can be: anything beyond it is not a burst but another
+    // timeline, and waiting for it would silence the stream for good.
+    Anchor &anchor = video ? video_anchor_ : audio_anchor_;
+    const Anchor &other = video ? audio_anchor_ : video_anchor_;
+    const std::deque<Frame> &queue = video ? video_queue_ : audio_queue_;
+    const int64_t now = steady_ms();
+    const int64_t earliest = now - static_cast<int64_t>(options_.max_drift_ms);
+    const int64_t latest = now + static_cast<int64_t>(options_.lookahead_ms) + MAX_SILENCE_MS;
+
+    // The source carries one clock: a track that has to anchor (again) takes
+    // the mapping of the other one wherever that still holds, so the
+    // cross-track offsets stay faithful to the source instead of depending
+    // on which frame arrived first.
+    for (const Anchor *candidate : {static_cast<const Anchor *>(&anchor), &other}) {
+        if (candidate->wall == 0)
+            continue;
+        const int64_t due = candidate->wall + (media_ms - candidate->media);
+        if (due >= earliest && due <= latest) {
+            anchor = *candidate;
+            return due;
         }
     }
-    anchor.wall = now;
+    anchor.wall = queue.empty() ? now : std::max(now, queue.back().due + 1);
     anchor.media = media_ms;
-    return now;
+    return anchor.wall;
 }
 
-void Publisher::wake_sender() {
+uint32_t Publisher::stream_timestamp(int64_t due) const {
+    return static_cast<uint32_t>(std::max<int64_t>(0, due - epoch_));
+}
+
+void Publisher::queue_metadata(std::string metadata) {
+    // Sent by the sender like everything else: a feeder that writes to a
+    // stalled connection would hold the publisher lock for as long.
+    metadata_queue_.push_back(std::move(metadata));
+    frames_sent_.fetch_add(1, std::memory_order_relaxed);
     sender_cv_.notify_all();
-    // The feed thread may be throttled on the look-ahead: wake it too.
-    feed_cv_.notify_all();
+}
+
+void Publisher::enqueue(std::deque<Frame> &queue, Frame &&frame) {
+    const bool next = queue.empty();
+    queue.push_back(std::move(frame));
+    if (next)
+        sender_cv_.notify_all();
 }
 
 void Publisher::feed_audio(int64_t pts_ms, std::string_view asc, std::string_view raw) {
@@ -261,8 +329,7 @@ void Publisher::feed_audio(int64_t pts_ms, std::string_view asc, std::string_vie
                 }
             }
             metadata_ = flv::metadata(-1, -1, true, true);
-            client_->send_metadata(metadata_);
-            frames_sent_.fetch_add(1, std::memory_order_relaxed);
+            queue_metadata(metadata_);
         }
 
         // Audio the server cannot carry must not silently ride the stream: an
@@ -285,31 +352,23 @@ void Publisher::feed_audio(int64_t pts_ms, std::string_view asc, std::string_vie
             return;
         }
 
-        // The source carries one clock: whichever track anchors first lends
-        // its mapping to the other, so cross-track offsets stay faithful to
-        // the source instead of depending on which frame arrived first.
-        if (audio_anchor_.wall == 0 && video_anchor_.wall != 0)
-            audio_anchor_ = video_anchor_;
-
-        int64_t due = anchor_due(audio_anchor_, pts_ms);
-        // The reference rounds its timestamps: (int) round(media - epoch).
-        uint32_t timestamp = static_cast<uint32_t>(std::max<int64_t>(
-            0, std::llround(static_cast<double>(due) - static_cast<double>(epoch_))));
+        const int64_t due = anchor_due(/*video=*/false, pts_ms);
+        const uint32_t timestamp = stream_timestamp(due);
 
         if (asc != aac_config_) {
             Frame header;
             header.due = due;
             header.timestamp = timestamp;
             header.body = flv::aac_sequence_header(asc);
-            audio_queue_.push_back(std::move(header));
+            header.sequence_header = true;
+            enqueue(audio_queue_, std::move(header));
             aac_config_ = std::string(asc);
         }
         Frame frame;
         frame.due = due;
         frame.timestamp = timestamp;
         frame.body = flv::aac_frame(raw);
-        audio_queue_.push_back(std::move(frame));
-        wake_sender();
+        enqueue(audio_queue_, std::move(frame));
         throttle_locked(lock);
     }
 }
@@ -327,10 +386,6 @@ void Publisher::feed_video(int64_t dts_ms, int64_t pts_ms, std::string_view anne
             return;
         }
 
-        // One clock for both tracks: see feed_audio.
-        if (video_anchor_.wall == 0 && audio_anchor_.wall != 0)
-            video_anchor_ = audio_anchor_;
-
         if (keyframe) {
             // The sequence header (and the metadata, once the dimensions are
             // known) ride the first keyframe that carries a configuration record.
@@ -344,8 +399,7 @@ void Publisher::feed_video(int64_t dts_ms, int64_t pts_ms, std::string_view anne
                     flv::metadata(dims_ok ? width : -1, dims_ok ? height : -1, true, true);
                 if (dims_metadata != metadata_) {
                     metadata_ = dims_metadata;
-                    client_->send_metadata(metadata_);
-                    frames_sent_.fetch_add(1, std::memory_order_relaxed);
+                    queue_metadata(metadata_);
                 }
                 if (dims_ok && width * 9 != height * 16 && warned_aspect_dims_ != dims_metadata) {
                     warned_aspect_dims_ = dims_metadata;
@@ -357,19 +411,21 @@ void Publisher::feed_video(int64_t dts_ms, int64_t pts_ms, std::string_view anne
                          "'scale=1280:720:force_original_aspect_ratio=decrease,"
                          "pad=1280:720:(ow-iw)/2:(oh-ih)/2' -c:v libx264 -c:a aac output.mp4");
                 }
+                avc_header_lost_ = true;
+            }
+            if (avc_header_lost_ && !avc_config_.empty()) {
                 // The sequence header itself precedes the keyframe on the stream,
                 // as its own paced video message with the same wall-derived
                 // timestamp as the frames. The source's raw media timestamps (a
                 // live DVR timeline can be tens of hours) must never leak onto
                 // the stream: the server drops video that far ahead of audio.
+                avc_header_lost_ = false;
                 Frame header;
-                header.due = anchor_due(video_anchor_, dts_ms);
-                header.timestamp = static_cast<uint32_t>(std::max<int64_t>(
-                    0,
-                    std::llround(static_cast<double>(header.due) - static_cast<double>(epoch_))));
-                header.body = flv::avc_sequence_header(avcc_config);
+                header.due = anchor_due(/*video=*/true, dts_ms);
+                header.timestamp = stream_timestamp(header.due);
+                header.body = flv::avc_sequence_header(avc_config_);
                 header.sequence_header = true;
-                video_queue_.push_back(std::move(header));
+                enqueue(video_queue_, std::move(header));
             }
             if (avc_config_.empty()) {
                 // Without the parameter sets no decoder can start, so video stays
@@ -391,23 +447,27 @@ void Publisher::feed_video(int64_t dts_ms, int64_t pts_ms, std::string_view anne
             return;
         }
 
-        // Decoding timestamps must not go backwards on the stream.
-        int64_t dts = std::max(dts_ms, last_video_dts_);
+        // Decoding timestamps must not go backwards on the stream. A step back
+        // beyond any drift is a new timeline instead: holding the old clock
+        // until the source reaches it again would present every frame of it at
+        // a wrong time, and the server drops such video but not the audio.
+        int64_t dts = dts_ms;
+        if (last_video_dts_ != INT64_MIN &&
+            dts_ms >= last_video_dts_ - static_cast<int64_t>(options_.max_drift_ms)) {
+            dts = std::max(dts_ms, last_video_dts_);
+        }
         last_video_dts_ = dts;
-        int64_t due = anchor_due(video_anchor_, dts);
+        const int64_t due = anchor_due(/*video=*/true, dts);
         // The composition time is the presentation timestamp minus the decoding
         // one; it is signed (a deeper reordering than expected is allowed).
         int64_t composition = pts_ms - dts;
         Frame frame;
         frame.due = due;
-        // The reference rounds its timestamps: (int) round(media - epoch).
-        frame.timestamp = static_cast<uint32_t>(std::max<int64_t>(
-            0, std::llround(static_cast<double>(due) - static_cast<double>(epoch_))));
+        frame.timestamp = stream_timestamp(due);
         frame.body = std::string(annexb); // Wrapped by the fused sender path.
         frame.keyframe = keyframe;
         frame.composition_time = static_cast<uint32_t>(composition & 0xFFFFFF);
-        video_queue_.push_back(std::move(frame));
-        wake_sender();
+        enqueue(video_queue_, std::move(frame));
         throttle_locked(lock);
     }
 }
@@ -416,101 +476,119 @@ void Publisher::throttle_locked(std::unique_lock<std::mutex> &lock) {
     if (client_ == nullptr || stopping_)
         return;
     const uint64_t generation = generation_;
-    const int64_t limit = static_cast<int64_t>(options_.lookahead_ms);
+    const int64_t full = static_cast<int64_t>(options_.lookahead_ms);
+    int64_t limit = full;
     while (running_.load(std::memory_order_acquire)) {
         if (client_ == nullptr || client_->is_closed() || stopping_ || generation != generation_) {
             return;
         }
-        int64_t now = steady_ms();
-        int64_t audio_ahead = audio_queue_.empty() ? 0 : audio_queue_.back().due - now;
-        int64_t video_ahead = video_queue_.empty() ? 0 : video_queue_.back().due - now;
-        if (audio_ahead <= limit && video_ahead <= limit)
+        // The wait is exact: only time brings the queues back within the
+        // look-ahead. The bound is for a connection that closes meanwhile.
+        const int64_t now = steady_ms();
+        int64_t ahead = 0;
+        for (const auto *queue : {&audio_queue_, &video_queue_}) {
+            if (!queue->empty())
+                ahead = std::max(ahead, queue->back().due - now);
+        }
+        if (ahead <= limit)
             return;
-        feed_cv_.wait_for(lock, std::chrono::milliseconds(5));
+        // Once full, a quarter has to drain first: refilling in bursts spares
+        // a wakeup per frame, each at the very moment the sender wakes too.
+        limit = full * 3 / 4;
+        feed_cv_.wait_for(lock, std::chrono::milliseconds(std::min<int64_t>(ahead - limit, 100)));
     }
 }
 
 void Publisher::run_sender() {
-    while (running_.load(std::memory_order_acquire)) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    while (!stopping_) {
+        // Everything about the next message is decided in one step under the
+        // lock: what it is, the connection it goes to, and its timestamp.
+        std::string metadata;
         Frame frame;
-        bool is_video = false;
-        uint64_t generation = 0;
-        {
-            std::unique_lock<std::mutex> lock(mutex_);
-            while (running_.load(std::memory_order_acquire)) {
-                if (stopping_)
-                    return;
-                generation = generation_;
-                if (client_ != nullptr && !client_->is_closed() &&
-                    (!audio_queue_.empty() || !video_queue_.empty())) {
-                    int64_t now = steady_ms();
-                    bool video_first = !video_queue_.empty() &&
-                                       (audio_queue_.empty() ||
-                                        video_queue_.front().due <= audio_queue_.front().due);
-                    auto &queue = video_first ? video_queue_ : audio_queue_;
-                    int64_t wait_ms = queue.front().due - now;
-                    if (wait_ms <= 0) {
-                        frame = std::move(queue.front());
-                        queue.pop_front();
-                        is_video = video_first;
-                        break;
-                    }
-                    sender_cv_.wait_for(lock,
-                                        std::chrono::milliseconds(std::min<int64_t>(wait_ms, 100)));
-                    continue;
-                }
-                sender_cv_.wait_for(lock, std::chrono::milliseconds(100));
-            }
+        bool is_metadata = false, is_video = false;
+        if (client_ == nullptr || client_->is_closed()) {
+            sender_cv_.wait(lock); // Until the next attach.
+            continue;
         }
-        if (!running_.load(std::memory_order_acquire))
-            return;
+        if (!metadata_queue_.empty()) {
+            is_metadata = true;
+            metadata = std::move(metadata_queue_.front());
+            metadata_queue_.pop_front();
+        } else if (!audio_queue_.empty() || !video_queue_.empty()) {
+            is_video =
+                !video_queue_.empty() &&
+                (audio_queue_.empty() || video_queue_.front().due <= audio_queue_.front().due);
+            auto &queue = is_video ? video_queue_ : audio_queue_;
+            const int64_t wait_ms = queue.front().due - steady_ms();
+            if (wait_ms > 0) {
+                sender_cv_.wait_for(lock, std::chrono::milliseconds(wait_ms));
+                continue;
+            }
+            frame = std::move(queue.front());
+            queue.pop_front();
+            // The stream timestamps must never go backwards or repeat; a
+            // decoder drops the track otherwise (the reference clamps its
+            // video dts for the same reason). Clamp per track.
+            uint32_t &last = is_video ? last_sent_video_ts_ : last_sent_audio_ts_;
+            if (frame.timestamp <= last)
+                frame.timestamp = last + 1;
+            last = frame.timestamp;
+        } else {
+            sender_cv_.wait(lock);
+            continue;
+        }
 
         // Sent outside the lock: TCP backpressure must not stall the feeder.
+        // The reference keeps the connection alive for the whole send.
+        std::shared_ptr<Client> client = client_;
+        sending_ = true;
+        lock.unlock();
+        bool sent = true;
+        // The time spent inside the send is time the kernel could not drain
+        // the socket: the most direct slow-connection measure there is.
+        const int64_t send_started = steady_ms();
         try {
-            Client *client = nullptr;
-            bool stale = false;
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                client = client_;
-                stale = client == nullptr || generation != generation_;
-            }
-            if (client != nullptr && !client->is_closed() && !stale) {
-                // The stream timestamps must never go backwards or repeat;
-                // a decoder drops the track otherwise (the reference clamps
-                // its video dts for the same reason). Clamp per track.
-                uint32_t &last = is_video ? last_sent_video_ts_ : last_sent_audio_ts_;
-                if (frame.timestamp <= last)
-                    frame.timestamp = last + 1;
-                last = frame.timestamp;
-                // The time spent inside the send is time the kernel could
-                // not drain the socket: the most direct slow-connection
-                // measure there is.
-                const int64_t send_started = steady_ms();
-                if (is_video && frame.sequence_header) {
-                    client->send_video(frame.timestamp, frame.body);
-                } else if (is_video) {
-                    client->send_video_annexb(frame.timestamp, frame.keyframe, frame.body,
-                                              frame.composition_time);
-                } else {
-                    client->send_audio(frame.timestamp, frame.body);
-                }
-                send_blocked_ms_.fetch_add(steady_ms() - send_started,
-                                           std::memory_order_relaxed);
-                frames_sent_.fetch_add(1, std::memory_order_relaxed);
-                if (is_video)
-                    video_frames_sent_.fetch_add(1, std::memory_order_relaxed);
-                bytes_sent_.fetch_add(frame.body.size(), std::memory_order_relaxed);
+            if (is_metadata) {
+                client->send_metadata(metadata);
+            } else if (is_video && frame.sequence_header) {
+                client->send_video(frame.timestamp, frame.body);
+            } else if (is_video) {
+                client->send_video_annexb(frame.timestamp, frame.keyframe, frame.body,
+                                          frame.composition_time);
             } else {
-                frames_dropped_.fetch_add(1, std::memory_order_relaxed);
+                client->send_audio(frame.timestamp, frame.body);
             }
         } catch (const std::exception &) {
-            // The connection dropped: park until the next attach.
-            std::lock_guard<std::mutex> lock(mutex_);
-            client_ = nullptr;
-            clear_queues();
-            generation_++;
+            sent = false;
         }
-        feed_cv_.notify_all();
+        send_blocked_ms_.fetch_add(steady_ms() - send_started, std::memory_order_relaxed);
+        if (sent && !is_metadata) {
+            frames_sent_.fetch_add(1, std::memory_order_relaxed);
+            if (is_video)
+                video_frames_sent_.fetch_add(1, std::memory_order_relaxed);
+            bytes_sent_.fetch_add(frame.body.size(), std::memory_order_relaxed);
+        }
+
+        lock.lock();
+        sending_ = false;
+        if (!sent && client_ == client) {
+            // The connection dropped: park until the next attach. A newer
+            // connection attached meanwhile is none of this failure's concern.
+            client_.reset();
+            clear_queues();
+            metadata_queue_.clear();
+            generation_++;
+            feed_cv_.notify_all();
+        } else if (audio_queue_.empty() && video_queue_.empty() && metadata_queue_.empty()) {
+            feed_cv_.notify_all(); // A drain may wait for this.
+        }
+        if (client.use_count() == 1) {
+            // The last reference: closing it takes no lock of ours.
+            lock.unlock();
+            client.reset();
+            lock.lock();
+        }
     }
 }
 

@@ -4,13 +4,12 @@ import threading
 import time
 import weakref
 
-from urllib.parse import urlsplit
 
-from ._core import CollectorSink, Publisher, Source, connect
+from ._core import Publisher, Relay, Source, connect
 from .client import (
     ZERO_MEDIA,
     _connected_message,
-    _tail_moov,
+    _trailing_index,
     _versions_message,
 )
 
@@ -20,10 +19,6 @@ CHUNK = 16384  # The size of one demuxer feed; also the pause latency bound.
 
 
 class _Permanent(RuntimeError):
-    pass
-
-
-class _Stopped(RuntimeError):
     pass
 
 
@@ -166,7 +161,7 @@ def _stop_at_exit(ref):
     player.stop()
 
     player._src = None
-    player._collector = None
+    player._relay = None
     player._client = None
     player._pub = None
     player._thread = None
@@ -204,6 +199,7 @@ class Player:
         playlist=None,
         on_connection=None,
         on_media_end=None,
+        send_timeout=15.0,
         log=None,
     ):
         if loop not in (True, False, "all"):
@@ -222,6 +218,7 @@ class Player:
         self._verify_tls = verify_tls
         self._connect_timeout = connect_timeout
         self._command_timeout = command_timeout
+        self._send_timeout = send_timeout
         self._reconnect_delay = reconnect_delay
         self._max_reconnect_delay = max_reconnect_delay
         self._freeze_interval = max(0.05, float(freeze_interval))
@@ -230,7 +227,6 @@ class Player:
             playlist if isinstance(playlist, _Playlist) else _Playlist(playlist)
         )
 
-        self._loop_base = 0
         self._loops = 0
         self._stall_seconds = 15.0  # Telegram drops a silent publisher at 10s.
         self._on_connection = on_connection
@@ -242,7 +238,9 @@ class Player:
         self._pub.set_logger(lambda message: self.log(f"warning: {message}"))
         self._lookahead_ms = float(lookahead_ms)
 
-        self._collector = CollectorSink()
+        # Joins the passes, the pauses and the media of the queue into one
+        # stream timeline, and keeps the position within the source.
+        self._relay = Relay(self._pub)
         self._client = None
         self._managed_source = False  # publish() sets this for paths it opened.
 
@@ -253,20 +251,6 @@ class Player:
         self._eof = False
         self._hold_eof = False
         self._error = None
-
-        # Set once any frame reaches the relay: a source that hits EOF
-        # without ever producing one is broken, not loopable.
-        self._saw_media = False
-
-        # The displayed position: the segment base plus the source time since
-        # the segment's first frame.
-        self._seg_base = 0.0
-        self._seg_dts = None
-        self._last_dts = 0.0
-
-        # The last keyframe seen: replayed as a freeze frame while paused.
-        self._keyframe = None  # (dts_ms, annexb, config)
-        self._freeze_dts = None
 
         # The rolling window (live sources only): a reader thread drains the
         # non-seekable source into it, so a pause holds its point while the
@@ -290,13 +274,15 @@ class Player:
 
         self._src = None
 
-        # A moov-at-end MP4 recovery: the demuxer is primed with the tail
-        # index and the media is replayed with absolute offsets.
-        self._primed = False
-        self._feed_pos = 0
+        # An MP4 with its index at the end: the demuxer is primed with it and
+        # the media is fed by absolute offsets. None for everything else.
+        self._feed_pos = None
 
         # Set to ask the worker to skip to the next playlist item.
         self._skip = False
+
+        # The next chunk opens the source: its container shows there.
+        self._opening = True
 
         # The first chunk read after a loop restart, verified before the
         # restart commits.
@@ -311,11 +297,7 @@ class Player:
     @property
     def position(self):
         """Seconds into the source (freezes while paused)."""
-        with self._lock:
-            if self._seg_dts is None:
-                return self._seg_base
-
-            return self._seg_base + (self._last_dts - self._seg_dts) / 1000.0
+        return self._relay.position_ms / 1000.0
 
     @property
     def paused(self):
@@ -399,10 +381,12 @@ class Player:
     def mute(self):
         with self._lock:
             self._muted = True
+            self._relay.set_muted(True)
 
     def unmute(self):
         with self._lock:
             self._muted = False
+            self._relay.set_muted(False)
 
     def play_next(self, source):
         """Plays ``source`` right after the current media, ahead of anything
@@ -480,6 +464,10 @@ class Player:
 
         with self._window_cond:
             self._window_cond.notify_all()
+
+        # Nothing more will be sent: this releases a worker that waits for the
+        # pacer or for a connection that accepts no data.
+        self._pub.detach()
 
         # The callbacks run on the worker thread itself, so stop() may be
         # called from there (an on_media_end that stops the player): joining
@@ -580,86 +568,16 @@ class Player:
             "error": self.error,
         }
 
-    def _relay(self):
-        collector = self._collector
-
-        if collector.has_video:
-            self._pub.set_expect_video(True)
-
-        for warning in collector.warnings:
-            self.log(f"warning: {warning}")
-
-        if collector.jumps:
-            self._pub.on_discontinuity()
-
-        # Loop passes continue the same stream timeline: frames carry raw source
-        # timestamps plus the pass offset, while the position bookkeeping
-        # stays raw (each pass restarts the displayed position).
-        offset = self._loop_base
-        frames = collector.frames
-
-        if frames:
-            self._saw_media = True
-
-        for frame in frames:
-            if frame["video"]:
-                dts = frame["dts_ms"] + offset
-
-                self._pub.feed_video(
-                    dts,
-                    frame["pts_ms"] + offset,
-                    frame["data"],
-                    frame["keyframe"],
-                    frame["config"],
-                )
-
-                with self._lock:
-                    if self._seg_dts is None:
-                        self._seg_dts = frame["dts_ms"]
-
-                    self._last_dts = frame["dts_ms"]
-
-                    if frame["keyframe"] and frame["config"]:
-                        self._keyframe = (
-                            dts,
-                            bytes(frame["data"]),
-                            bytes(frame["config"]),
-                        )
-
-            else:
-                pts = frame["pts_ms"] + offset
-
-                with self._lock:
-                    if self._seg_dts is None:
-                        self._seg_dts = frame["pts_ms"]
-
-                    self._last_dts = max(self._last_dts, frame["pts_ms"])
-                    muted = self._muted
-
-                if not muted:
-                    self._pub.feed_audio(pts, frame["config"], frame["data"])
-
-        if collector.jumps:
-            # The batch that carried the jump straddles two timelines, so
-            # its frames anchor nothing: a new source timeline measures the
-            # position from the next, clean batch.
-            with self._lock:
-                self._seg_base = 0.0
-                self._seg_dts = None
-
-        collector.clear()
-
     def _run(self):
         delay = self._reconnect_delay
 
         try:
             while not self._stopped:
+                self._connected_at = None
+
                 try:
                     self._session()
 
-                    return
-
-                except _Stopped:
                     return
 
                 except _Permanent as error:
@@ -671,6 +589,15 @@ class Player:
                 except (RuntimeError, ConnectionError, OSError) as error:
                     if self._stopped:
                         return
+
+                    # Drops far apart are unrelated: only a server that keeps
+                    # refusing earns the longer delays.
+                    if (
+                        self._connected_at is not None
+                        and time.monotonic() - self._connected_at
+                        >= self._max_reconnect_delay
+                    ):
+                        delay = self._reconnect_delay
 
                     self.log(
                         f"The RTMP connection dropped ({error}); retrying in "
@@ -701,7 +628,7 @@ class Player:
             if self._stopped:
                 return False
 
-            time.sleep(min(0.1, until - time.monotonic()))
+            time.sleep(max(0.0, min(0.1, until - time.monotonic())))
 
         return not self._stopped
 
@@ -741,9 +668,11 @@ class Player:
             verify_tls=self._verify_tls,
             connect_timeout=self._connect_timeout,
             command_timeout=self._command_timeout,
+            send_timeout=self._send_timeout,
         )
 
-        elapsed_ms = (time.monotonic() - started) * 1000.0
+        self._connected_at = time.monotonic()
+        elapsed_ms = (self._connected_at - started) * 1000.0
 
         self._client = client
         self._pub.attach(client)
@@ -751,34 +680,17 @@ class Player:
         self.log(_connected_message(url, client.remote, elapsed_ms))
         self._fire_connection(True)
 
-        # A fresh session starts its own pass: recovery and zero-frame
-        # accounting reset with it, and the position measures from this
-        # session's first frame (a source timeline that reset behind our
-        # back must not leak in as hours of negative position).
-        self._saw_media = False
-        self._primed = False
-        self._feed_pos = 0
+        # The demuxer outlives the connection: a file goes on from where it
+        # was, and a container that sends its headers once stays readable. A
+        # live source went on alone, so its position measures from here.
+        if not _seekable(self._source):
+            self._relay.reset_position()
 
-        with self._lock:
-            self._seg_base = 0.0
-            self._seg_dts = None
-
-        self._src = Source(self._collector)
+        if self._src is None:
+            self._src = Source(self._relay)
 
         try:
-            self._feed_loop()
-
-            if self._stopped:
-                raise _Stopped()
-
-            self._src.finish()
-            self._relay()
-
-            self._pub.drain(10.0)
-            client.wait_closed(1.0)
-
-        except _Stopped:
-            raise
+            self._feed_loop(client)
 
         except RuntimeError as error:
             if client.is_closed:
@@ -793,7 +705,7 @@ class Player:
             self._client = None
             self._fire_connection(False)
 
-    def _feed_loop(self):
+    def _feed_loop(self, client):
         # A live session that sends nothing while the source keeps
         # producing is a dead stream wearing an open connection: Telegram's
         # server drops a silent publisher after 10 seconds, so quiet past
@@ -808,15 +720,17 @@ class Player:
         backpressure_last_log = 0.0
 
         while not self._stopped:
+            # Checked while paused too, and before the source is read: what is
+            # fed to a dead connection is lost.
+            if client.is_closed:
+                raise ConnectionError("the server closed the connection")
+
             with self._lock:
                 skip = self._skip
                 self._skip = False
 
             if skip:
-                nxt = self._playlist._advance(self._loop == "all")
-
-                if nxt is not None:
-                    self._install(nxt)
+                self._switch()
 
                 continue
 
@@ -829,25 +743,24 @@ class Player:
 
                     self.log("The source ended; holding the last frame")
 
-                if self._eof:
-                    nxt = self._playlist._advance(self._loop == "all")
+                if self._eof and self._switch():
+                    continue
 
-                    if nxt is not None:
-                        self._install(nxt)
+                if not self._relay.hold(int(self._freeze_interval * 1000)):
+                    time.sleep(0.1)
 
-                        continue
+                    continue
 
-                self._hold_frozen()
+                self._sleep(self._freeze_interval)
 
                 continue
 
             chunk = self._next_chunk()
 
             if not chunk:
-                if not self._saw_media and self._recover_mp4():
-                    continue
+                self._src.finish()
 
-                if not self._saw_media:
+                if not self._relay.saw_media:
                     raise _Permanent(ZERO_MEDIA)
 
                 if self._loop is True and self._restart():
@@ -860,21 +773,21 @@ class Player:
 
                 self._fire_media_end()
 
-                nxt = self._playlist._advance(self._loop == "all")
-
-                if nxt is not None:
-                    self._install(nxt)
+                if not self._stopped:
+                    self._switch()
 
                 continue
 
-            if self._primed:
+            if self._feed_pos is not None:
                 self._src.feed_at(chunk, self._feed_pos)
                 self._feed_pos += len(chunk)
 
             else:
                 self._src.feed(chunk)
 
-            self._relay()
+                if self._opening:
+                    self._opening = False
+                    self._prime(chunk)
 
             sent = self._pub.frames_sent
             if sent != sent_mark:
@@ -904,6 +817,24 @@ class Player:
             else:
                 backpressure_since = None
 
+    def _switch(self):
+        """Moves on to the next media of the queue; False when none is left.
+        An item that does not open costs a log line, not the stream."""
+        for _ in range(len(self._playlist)):
+            source = self._playlist._advance(self._loop == "all")
+
+            if source is None:
+                return False
+
+            try:
+                self._install(source)
+            except OSError as error:
+                self.log(f"error: skipping a queued media: {error}")
+            else:
+                return True
+
+        return False
+
     def _install(self, source):
         """Swaps in a new source and starts its pass; the connection stays
         up and the stream timeline continues past the previous media. Paths
@@ -918,7 +849,6 @@ class Player:
         self._managed_source = managed
 
         self._begin_pass()
-        self._src = Source(self._collector)
 
         if old_managed:
             try:
@@ -929,41 +859,35 @@ class Player:
         self.log("Switching to the next media")
 
     def _begin_pass(self):
-        """Starts a pass on the stream timeline: the offset climbs one
-        millisecond past the highest timestamp ever sent, so the pass never
-        rewinds the stream or collides with the publisher's clamp."""
+        """Starts the source from its beginning, with a demuxer of its own;
+        the relay continues the stream timeline."""
+        self._relay.begin_pass()
+        self._src = Source(self._relay)
+
         with self._lock:
-            self._loop_base = self._loop_base + int(self._last_dts) + 1
-            self._seg_base = 0.0
-            self._seg_dts = None
-            self._freeze_dts = None
-            self._keyframe = None
             self._eof = False
             self._hold_eof = False
 
-        self._saw_media = False
-        self._primed = False
-        self._feed_pos = 0
+        self._feed_pos = None
+        self._opening = True
         self._pending = b""
 
-    def _recover_mp4(self):
-        """A progressive MP4 whose moov sits at the tail streams blind to EOF:
-        read the index from the tail, prime the demuxer with it, and replay
-        the media against absolute offsets."""
-        found = _tail_moov(self._source)
+    def _prime(self, head):
+        """An MP4 with its index at the end plays from that: the demuxer gets
+        it now, and the media from the start by absolute offsets."""
+        if self._reader is not None:
+            return
 
-        if found is None:
-            return False
+        index = _trailing_index(self._source, head)
 
-        self._src.prime(found[0])
+        if index is None:
+            return
+
+        self._src.prime(index)
         self._source.seek(0)
-
-        self._primed = True
         self._feed_pos = 0
 
         self.log("MP4 with a trailing index: recovered via a tail moov read")
-
-        return True
 
     def _restart(self):
         try:
@@ -990,39 +914,11 @@ class Player:
         with self._lock:
             self._loops += 1
 
-        # The fresh demuxer is not primed, and the new pass must earn its
-        # media again: a moov-at-end source re-recovers on its own EOF, and
-        # a source that turns empty is caught by the zero-frame guard.
         self._pending = chunk
-        self._src = Source(self._collector)
 
         self.log("Looping: the source restarted")
 
         return True
-
-    def _hold_frozen(self):
-        with self._lock:
-            keyframe = self._keyframe
-            freeze = self._freeze_dts
-
-        if keyframe is None:
-            time.sleep(0.1)
-
-            return
-
-        dts, annexb, config = keyframe
-
-        if freeze is None:
-            freeze = dts
-
-        freeze += int(self._freeze_interval * 1000)
-
-        with self._lock:
-            self._freeze_dts = freeze
-
-        self._pub.feed_video(freeze, freeze, annexb, True, config)
-
-        time.sleep(self._freeze_interval)
 
     def _next_chunk(self):
         if self._pending:

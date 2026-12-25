@@ -6,13 +6,16 @@
 // Threading model: one background reader thread services the socket (control
 // messages, acknowledgements, pings, command results); media messages are
 // written synchronously by the caller (at most one writer per client besides
-// control replies, which are mutex-guarded).
+// control replies, which are mutex-guarded). The socket never blocks: every
+// wait is a poll with a bound, so a peer that stops answering can neither
+// hang a connect, a send nor a close.
 //
 // Clean-room implementation written against the public RTMP/AMF0 specs.
 
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <memory>
@@ -27,7 +30,7 @@
 
 namespace tgrtmp {
 
-class Client {
+class Client : public std::enable_shared_from_this<Client> {
   public:
     struct Options {
         uint32_t out_chunk_size = 4096; // Fewer chunk headers than the default 128 bytes.
@@ -35,12 +38,15 @@ class Client {
         bool verify_tls = true;
         double connect_timeout_s = 15.0;
         double command_timeout_s = 10.0;
+        // How long a send may make no progress at all before the connection
+        // is given up (Telegram drops a publisher silent for 10 seconds).
+        double send_timeout_s = 15.0;
     };
 
     // Connect to an RTMP(S) server and start publishing a stream.
     // `url` is the RTMP application, e.g. "rtmps://dc4-1.rtmp.t.me/s/";
     // `key` is the stream key. Throws std::runtime_error on failure.
-    static std::unique_ptr<Client> publish(std::string_view url, std::string_view key,
+    static std::shared_ptr<Client> publish(std::string_view url, std::string_view key,
                                            const Options &options);
 
     ~Client();
@@ -63,7 +69,8 @@ class Client {
     void send_video_annexb(uint32_t timestamp_ms, bool keyframe, std::string_view annexb,
                            uint32_t composition_time);
 
-    // Stop publishing and close the connection (safe to call twice).
+    // Stop publishing and close the connection (safe to call twice). Returns
+    // within about a second even if the peer stopped reading.
     void close();
 
     bool is_closed() const { return closed_.load(std::memory_order_acquire); }
@@ -97,8 +104,16 @@ class Client {
         void fail(std::string message);
     };
 
-    void handshake_();
+    using Clock = std::chrono::steady_clock;
+
+    void tls_connect_(Clock::time_point deadline);
+    void handshake_(Clock::time_point deadline);
     void run_reader();
+    // One non-blocking transfer: the bytes moved, or an Io code.
+    int try_read(char *buffer, size_t length);
+    int try_write(const char *data, size_t length);
+    // Waits for data and reads it; 0 at the end of the stream.
+    int read_wait(char *buffer, size_t length, Clock::time_point deadline);
     bool read_some(); // One TLS/TCP read into the parser; false on EOF/error.
     void write_all(std::string_view data);
     void write_message(uint32_t chunk_stream, uint8_t type_id, uint32_t stream_id,
@@ -130,6 +145,11 @@ class Client {
     ChunkWriter writer_;
     ChunkParser parser_;
     std::mutex write_mutex_;
+    // OpenSSL forbids concurrent calls on one SSL object, and the reader
+    // thread reads while the sender writes: each call holds this one (never
+    // across a wait).
+    std::mutex ssl_mutex_;
+    std::atomic<int64_t> close_deadline_ms_{0}; // Set by close(): writers give up then.
     std::atomic<bool> closed_{false};
     mutable std::mutex state_mutex_;
     std::string error_;

@@ -267,7 +267,7 @@ def test_a_tail_moov_mp4_recovers_and_plays(factory, moov_at_end_mp4, loop):
 
 def test_a_tail_moov_mp4_without_seek_stays_loud(factory, moov_at_end_mp4):
     """A non-seekable handle cannot read its own tail: the player must stop
-    with the zero-media error instead of spinning or holding a dead stream."""
+    with an error that says so, not spin or hold a dead stream."""
 
     class Unseekable:
         def __init__(self, path):
@@ -284,7 +284,9 @@ def test_a_tail_moov_mp4_without_seek_stays_loud(factory, moov_at_end_mp4):
     player, server = factory(Unseekable(moov_at_end_mp4), log=messages.append)
 
     assert wait_for(lambda: player.stopped, 30), "the player did not stop"
-    assert player.error and "no media" in player.error, f"error: {player.error!r}"
+    assert player.error and "moov after its media" in player.error, (
+        f"error: {player.error!r}"
+    )
     assert player.stats["loops"] == 0
     assert "Looping: the source restarted" not in messages
     player.stop()
@@ -647,9 +649,7 @@ def test_a_mid_gop_reconnect_never_commits_audio_only(gop45_ts, monkeypatch):
         # Every metadata ever sent carried dimensions: none was the
         # dimensionless one that commits the livestream to audio-only.
         assert len(server.metadata_all) >= 2, server.metadata_all
-        assert all("width" in meta for meta in server.metadata_all), (
-            server.metadata_all
-        )
+        assert all("width" in meta for meta in server.metadata_all), server.metadata_all
         assert not any("audio-only" in m for m in messages), messages
     finally:
         if player is not None:
@@ -703,15 +703,8 @@ def test_a_source_timeline_reset_keeps_the_position_sane(factory, media, tmp_pat
 def test_a_silent_stream_reconnects(factory, sample10, monkeypatch):
     """A session that stops sending while the source keeps producing is a
     zombie the server has given up on: the player must reconnect it."""
-    real = tgrtmp.player.Publisher
 
-    class Silent:
-        def __init__(self, *args, **kwargs):
-            self.inner = real(*args, **kwargs)
-
-        def __getattr__(self, name):
-            return getattr(self.inner, name)
-
+    class Silent(tgrtmp.player.Publisher):
         @property
         def frames_sent(self):
             return 0
