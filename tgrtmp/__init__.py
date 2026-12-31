@@ -16,5 +16,5 @@ __all__ = [
     "__version__",
 ]
 
-__copyright__ = "Copyright (c) 2026 AYMENJD"
+__copyright__ = "Copyright (c) 2026-2027 AYMENJD"
 __license__ = "MIT License"
