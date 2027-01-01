@@ -30,6 +30,7 @@ constexpr uint64_t kBlock = 0xA1;
 constexpr uint64_t kReferenceBlock = 0xFB;
 
 constexpr int TRACK_TYPE_VIDEO = 1;
+constexpr int TRACK_TYPE_AUDIO = 2;
 
 // The largest element worth buffering: no frame or header comes close, and a
 // damaged size would hold the stream until the source ends.
@@ -336,6 +337,8 @@ void MkvDemuxer::parse_tracks(std::string_view data) {
         return true;
     };
 
+    bool has_video = false, has_audio = false;
+    std::string other_video, other_audio; // What the warnings name.
     while (offset + 2 <= data.size()) {
         uint64_t id = 0, size = 0;
         bool unknown = false;
@@ -346,6 +349,7 @@ void MkvDemuxer::parse_tracks(std::string_view data) {
         if (id == kTrackEntry && !unknown) {
             Track track;
             std::string codec;
+            int type = 0;
             size_t at = content;
             while (at + 2 <= content_end) {
                 uint64_t child_id = 0, child_size = 0;
@@ -362,7 +366,7 @@ void MkvDemuxer::parse_tracks(std::string_view data) {
                             (track.number << 8) | static_cast<unsigned char>(data[value + i]);
                     }
                 } else if (child_id == kTrackType && child_size == 1) {
-                    int type = static_cast<unsigned char>(data[value]);
+                    type = static_cast<unsigned char>(data[value]);
                     track.video = type == TRACK_TYPE_VIDEO;
                 } else if (child_id == kCodecId) {
                     codec.assign(data.substr(value, static_cast<size_t>(child_size)));
@@ -376,31 +380,36 @@ void MkvDemuxer::parse_tracks(std::string_view data) {
                     }
                 }
             }
-            // Only H.264 video and AAC audio are publishable; the codec id
-            // may precede the track type, so the filter runs at entry end.
+            // Only H.264 video and AAC audio are publishable, one track of
+            // each: a movie in two languages would play both at once. The
+            // codec id may precede the track type, so this runs at entry end.
+            const bool aac = !track.video && codec.rfind("A_AAC", 0) == 0;
+            bool &taken = track.video ? has_video : has_audio;
             if (track.video && codec != "V_MPEG4/ISO/AVC") {
-                if (warner_) {
-                    warner_("An MKV video track (" + codec +
-                            ") is not H.264: Telegram's RTMP server accepts H.264 only, "
-                            "publishing continues without it");
-                }
-                track.number = 0;
-            }
-            if (!track.video && codec.rfind("A_AAC", 0) != 0 && !codec.empty()) {
-                if (warner_) {
-                    warner_("An MKV audio track (" + codec +
-                            ") is not AAC: Telegram's RTMP server accepts AAC only, "
-                            "publishing continues without it");
-                }
-                track.number = 0;
-            }
-            if (track.number != 0) {
+                if (other_video.empty())
+                    other_video = codec;
+            } else if (!track.video && !aac) {
+                // Subtitles and the like are no sound, and nobody misses them.
+                if (type == TRACK_TYPE_AUDIO && other_audio.empty())
+                    other_audio = codec;
+            } else if (track.number != 0 && !taken) {
                 // H.264 tracks without CodecPrivate still publish through
                 // in-band SPS/PPS (like the TS path).
+                taken = true;
                 tracks_.push_back(std::move(track));
             }
         }
         offset = content_end;
+    }
+    if (!has_video && !other_video.empty() && warner_) {
+        warner_("The video of the MKV file (" + other_video +
+                ") is not H.264: Telegram's RTMP server accepts H.264 only, publishing "
+                "continues without video");
+    }
+    if (!has_audio && !other_audio.empty() && warner_) {
+        warner_("The sound of the MKV file (" + other_audio +
+                ") is not AAC: Telegram's RTMP server accepts AAC only, publishing "
+                "continues without audio");
     }
     if (tracks_.empty()) {
         fail("The MKV file carries no H.264 video or AAC audio track that Telegram's "

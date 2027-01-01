@@ -25,7 +25,7 @@ int64_t pes_timestamp(const unsigned char *p) {
     return value;
 }
 
-unsigned char u8(const std::string &data, size_t offset) {
+unsigned char u8(std::string_view data, size_t offset) {
     return static_cast<unsigned char>(data[offset]);
 }
 
@@ -142,6 +142,61 @@ void TsDemuxer::process_packet(const unsigned char *p, const DemuxSink &sink) {
     }
 }
 
+namespace {
+
+enum class OtherCodec { None, Video, Audio };
+
+// What a stream that can not be published carries, for the warning. The
+// server accepts H.264 video and AAC sound only.
+OtherCodec other_codec(int stream_type, std::string_view descriptors) {
+    switch (stream_type) {
+    case 0x01: // MPEG-1 video.
+    case 0x02: // MPEG-2 video.
+    case 0x10: // MPEG-4 Part 2.
+    case 0x20: // H.264 with several views.
+    case 0x24: // H.265.
+    case 0x33: // H.266.
+    case 0x42: // AVS.
+    case 0xD2: // AVS2.
+    case 0xEA: // VC-1.
+        return OtherCodec::Video;
+    case 0x03: // MP3.
+    case 0x04: // MP3.
+    case 0x11: // AAC in LATM.
+    case 0x81: // AC-3.
+    case 0x82: // DTS.
+    case 0x87: // E-AC-3.
+    case 0x90: // Opus, in some muxers.
+        return OtherCodec::Audio;
+    case 0x06: // Private: its descriptors say what it is.
+        break;
+    default:
+        return OtherCodec::None;
+    }
+    size_t at = 0;
+    while (at + 2 <= descriptors.size()) {
+        const int tag = u8(descriptors, at);
+        const std::string_view body = descriptors.substr(at + 2).substr(
+            0, static_cast<size_t>(u8(descriptors, at + 1)));
+        if (tag == 0x6A || tag == 0x7A || tag == 0x7B || tag == 0x7C) // AC-3, E-AC-3, DTS, AAC.
+            return OtherCodec::Audio;
+        if (tag == 0x05) { // The registered name of the format.
+            for (std::string_view name : {"Opus", "AC-3", "EAC3", "AC-4", "DTS1", "DTS2", "DTS3"}) {
+                if (body.substr(0, 4) == name)
+                    return OtherCodec::Audio;
+            }
+            for (std::string_view name : {"HEVC", "AV01", "VP09", "VC-1"}) {
+                if (body.substr(0, 4) == name)
+                    return OtherCodec::Video;
+            }
+        }
+        at += 2 + static_cast<size_t>(u8(descriptors, at + 1));
+    }
+    return OtherCodec::None;
+}
+
+} // namespace
+
 void TsDemuxer::process_psi(const unsigned char *payload, size_t length, bool pusi, int pid) {
     std::string section;
     if (!(pid == 0 ? pat_asm_.feed(payload, length, section, pusi)
@@ -186,24 +241,32 @@ void TsDemuxer::process_psi(const unsigned char *payload, size_t length, bool pu
             video_pid_ = elementary;
         } else if (stream_type == 0x0F && audio_pid_ < 0) { // AAC, ADTS.
             audio_pid_ = elementary;
-        } else if (stream_type == 0x24 || stream_type == 0x42 || stream_type == 0x10 ||
-                   stream_type == 0x20) {
-            // HEVC, AVS or MPEG-4 Part 2 video: Telegram's server accepts
-            // H.264 only. Warn; the stream continues without video.
-            saw_video_ish = true;
-        } else if (stream_type == 0x03 || stream_type == 0x04 || stream_type == 0x11 ||
-                   stream_type == 0x81 || stream_type == 0x82 || stream_type == 0x90) {
-            // MP3, LATM, AC-3, DTS, Opus: the server accepts AAC only.
-            saw_audio_ish = true;
+        } else {
+            const size_t described = std::min(offset + 5 + es_info, end);
+            switch (other_codec(
+                stream_type,
+                std::string_view(section).substr(offset + 5, described - (offset + 5)))) {
+            case OtherCodec::Video:
+                saw_video_ish = true;
+                break;
+            case OtherCodec::Audio:
+                saw_audio_ish = true;
+                break;
+            case OtherCodec::None:
+                break;
+            }
         }
         offset += 5 + es_info;
     }
-    if ((saw_video_ish || saw_audio_ish) && warner_) {
-        if (saw_video_ish && video_pid_ < 0) {
+    saw_video_ish = saw_video_ish && video_pid_ < 0;
+    saw_audio_ish = saw_audio_ish && audio_pid_ < 0;
+    if ((saw_video_ish || saw_audio_ish) && warner_ && !warned_codec_) {
+        warned_codec_ = true;
+        if (saw_video_ish) {
             warner_("The stream's video codec is not H.264: Telegram's RTMP server accepts "
                     "H.264 only, publishing continues without video");
         }
-        if (saw_audio_ish && audio_pid_ < 0) {
+        if (saw_audio_ish) {
             warner_("The stream's audio codec is not AAC: Telegram's RTMP server accepts "
                     "AAC only, publishing continues without audio");
         }

@@ -83,6 +83,7 @@ class TsDemuxer {
     std::function<void(const char *)> warner_;
     uint64_t fed_bytes_ = 0;
     bool warned_no_pmt_ = false;
+    bool warned_codec_ = false; // The program map comes again and again.
 };
 
 } // namespace tgrtmp

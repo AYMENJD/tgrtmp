@@ -155,6 +155,9 @@ def needs_transcode(source) -> bool:
         except RuntimeError:
             return True
 
+        if collector.warnings:
+            return True
+
         offset = 0 if tail is not None else None
 
         if offset is not None:
@@ -194,7 +197,7 @@ def needs_transcode(source) -> bool:
             if fed >= _PROBE_BYTES:
                 break
 
-        return not collector.has_video
+        return bool(collector.warnings) or not collector.has_video
     finally:
         if managed:
             handle.close()

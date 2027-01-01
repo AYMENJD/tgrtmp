@@ -48,6 +48,7 @@ constexpr uint32_t kAvc3 = make_box_type('a', 'v', 'c', '3');
 constexpr uint32_t kAvcC = make_box_type('a', 'v', 'c', 'C');
 constexpr uint32_t kMp4a = make_box_type('m', 'p', '4', 'a');
 constexpr uint32_t kEsds = make_box_type('e', 's', 'd', 's');
+constexpr uint32_t kWave = make_box_type('w', 'a', 'v', 'e');
 constexpr uint32_t kHvc1 = make_box_type('h', 'v', 'c', '1');
 constexpr uint32_t kHev1 = make_box_type('h', 'e', 'v', '1');
 
@@ -305,7 +306,12 @@ void Mp4Demuxer::parse_moov(std::string_view box, const DemuxSink &) {
             break;
         case kHdlr:
             if (!tracks_.empty()) {
-                tracks_.back().video = rd32(content, 8) == make_box_type('v', 'i', 'd', 'e');
+                // QuickTime has a second one for the data, which says nothing here.
+                const uint32_t handler = rd32(content, 8);
+                if (handler == make_box_type('v', 'i', 'd', 'e'))
+                    tracks_.back().video = true;
+                else if (handler == make_box_type('s', 'o', 'u', 'n'))
+                    tracks_.back().sound = true;
             }
             break;
         case kTkhd:
@@ -341,17 +347,29 @@ void Mp4Demuxer::parse_moov(std::string_view box, const DemuxSink &) {
         }
     }
 
-    bool has_video = false, has_audio = false;
-    for (const Track &track : tracks_) {
-        if (track.video) {
-            has_video = true;
-            if (track.config.empty()) {
-                fail("The MP4 file carries video but no H.264 track that Telegram's RTMP server "
-                     "accepts");
-            }
-        } else if (!track.config.empty()) {
-            has_audio = true;
+    // A livestream has one picture and one sound: the first track of each that
+    // can be published. A movie in two languages would play both at once.
+    bool saw_video = false, has_video = false, has_audio = false;
+    const Track *other_sound = nullptr;
+    for (Track &track : tracks_) {
+        bool &taken = track.video ? has_video : has_audio;
+        saw_video = saw_video || track.video;
+        if (!track.config.empty()) {
+            if (taken)
+                track.config.clear();
+            taken = true;
+        } else if (track.sound && other_sound == nullptr) {
+            other_sound = &track;
         }
+    }
+    if (saw_video && !has_video) {
+        fail("The MP4 file carries video but no H.264 track that Telegram's RTMP server "
+             "accepts");
+    }
+    if (other_sound != nullptr && !has_audio && warner_) {
+        warner_("The sound of the MP4 file (" + other_sound->codec +
+                ") is not AAC: Telegram's RTMP server accepts AAC only, publishing "
+                "continues without audio");
     }
     if (!has_video && !has_audio) {
         fail("The MP4 file carries no H.264/AAC track that Telegram's RTMP server accepts");
@@ -373,6 +391,34 @@ void Mp4Demuxer::parse_moov(std::string_view box, const DemuxSink &) {
     }
 }
 
+namespace {
+
+struct Child {
+    uint32_t type = 0;
+    std::string_view body;
+};
+
+// The boxes of `entry` from `start` on, as long as they tile it; trailing
+// padding is tolerated.
+std::vector<Child> walk_children(std::string_view entry, size_t start) {
+    std::vector<Child> children;
+    size_t at = start;
+    while (at + 8 <= entry.size()) {
+        uint64_t size = 0;
+        uint32_t type = 0;
+        size_t header = 0;
+        if (!read_box_header(entry, at, size, type, header))
+            break;
+        if (size < header || at + size > entry.size())
+            break;
+        children.push_back({type, entry.substr(at + header, static_cast<size_t>(size) - header)});
+        at += static_cast<size_t>(size);
+    }
+    return children;
+}
+
+} // namespace
+
 void Mp4Demuxer::parse_stsd(Track &track, std::string_view stsd) {
     if (stsd.size() < 8)
         return;
@@ -388,36 +434,20 @@ void Mp4Demuxer::parse_stsd(Track &track, std::string_view stsd) {
             break;
         std::string_view entry = stsd.substr(offset + header, static_cast<size_t>(size) - header);
 
+        if (track.codec.empty()) {
+            for (int shift = 24; shift >= 0; shift -= 8) {
+                const char letter = static_cast<char>((format >> shift) & 0xFF);
+                track.codec += letter > ' ' && letter < 0x7F ? letter : '?';
+            }
+        }
+
         if (format == kAvc1 || format == kAvc3) {
             track.video = true;
-            // Walk the child boxes of the sample entry. The fixed fields
-            // before them differ between muxers (the ISO layout ends at 74,
-            // QuickTime-flavoured files carry extra version fields), so try
-            // each plausible offset and keep the walk that tiles the entry.
-            struct Child {
-                uint32_t type = 0;
-                std::string_view body;
-            };
-            auto walk_children = [&](size_t start) -> std::vector<Child> {
-                // Walk while valid boxes tile; trailing padding is tolerated.
-                std::vector<Child> children;
-                size_t at = start;
-                while (at + 8 <= entry.size()) {
-                    uint64_t size = 0;
-                    uint32_t type = 0;
-                    size_t header = 0;
-                    if (!read_box_header(entry, at, size, type, header))
-                        break;
-                    if (size < header || at + size > entry.size())
-                        break;
-                    children.push_back(
-                        {type, entry.substr(at + header, static_cast<size_t>(size) - header)});
-                    at += static_cast<size_t>(size);
-                }
-                return children;
-            };
+            // The fixed fields before the child boxes differ between muxers
+            // (the ISO layout ends at 74, QuickTime-flavoured files carry
+            // extra version fields): try each plausible offset.
             for (size_t start : {size_t(78), size_t(74), size_t(82), size_t(32)}) {
-                for (const Child &child : walk_children(start)) {
+                for (const Child &child : walk_children(entry, start)) {
                     if (child.type == kAvcC) {
                         track.config.assign(child.body);
                         // lengthSizeMinusOne lives in the record's 6th byte.
@@ -435,31 +465,19 @@ void Mp4Demuxer::parse_stsd(Track &track, std::string_view stsd) {
             }
         } else if (format == kMp4a) {
             track.video = false;
-            struct Child {
-                uint32_t type = 0;
-                std::string_view body;
-            };
-            auto walk_children = [&](size_t start) -> std::vector<Child> {
-                std::vector<Child> children;
-                size_t at = start;
-                while (at + 8 <= entry.size()) {
-                    uint64_t size = 0;
-                    uint32_t type = 0;
-                    size_t header = 0;
-                    if (!read_box_header(entry, at, size, type, header))
-                        break;
-                    if (size < header || at + size > entry.size())
-                        break;
-                    children.push_back(
-                        {type, entry.substr(at + header, static_cast<size_t>(size) - header)});
-                    at += static_cast<size_t>(size);
-                }
-                return children;
-            };
-            for (size_t start : {size_t(28), size_t(24), size_t(32), size_t(36)}) {
-                for (const Child &child : walk_children(start)) {
-                    if (child.type == kEsds) {
+            // QuickTime files have longer entries, by their version, and keep
+            // the configuration one box deeper.
+            const size_t version = entry.size() < 10 ? 0 : rd32(entry, 6) & 0xFFFF;
+            const size_t first = version == 1 ? 44 : version == 2 ? 64 : 28;
+            for (size_t start : {first, size_t(28), size_t(24), size_t(32), size_t(36)}) {
+                for (const Child &child : walk_children(entry, start)) {
+                    if (child.type == kEsds)
                         parse_esds(track, child.body);
+                    if (child.type != kWave)
+                        continue;
+                    for (const Child &inner : walk_children(child.body, 0)) {
+                        if (inner.type == kEsds)
+                            parse_esds(track, inner.body);
                     }
                 }
                 if (!track.config.empty())
@@ -506,13 +524,10 @@ void Mp4Demuxer::parse_esds(Track &track, std::string_view esds) {
             unsigned char object_type = static_cast<unsigned char>(esds[offset]);
             if (object_type != 0x40 && object_type != 0x66 && object_type != 0x67 &&
                 object_type != 0x68) {
-                // Not AAC: the track stays unpublishable; say so.
-                if (warner_) {
-                    warner_("The MP4 audio track is not AAC (object type " +
-                            std::to_string(object_type) +
-                            "): Telegram's RTMP server accepts AAC only, publishing "
-                            "continues without audio");
-                }
+                // Not AAC: the track stays without a configuration.
+                track.codec = object_type == 0x69 || object_type == 0x6B
+                                  ? "MP3"
+                                  : "object type " + std::to_string(object_type);
                 return;
             }
             offset += 13;

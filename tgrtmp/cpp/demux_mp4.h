@@ -62,6 +62,8 @@ class Mp4Demuxer {
     struct Track {
         int id = 0;
         bool video = false;
+        bool sound = false;
+        std::string codec; // As the warning names it.
         uint32_t timescale = 1000;
         std::string config; // AVCDecoderConfigurationRecord, or AudioSpecificConfig.
         size_t length_size = 4;
