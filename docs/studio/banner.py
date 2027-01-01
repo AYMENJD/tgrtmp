@@ -40,8 +40,11 @@ OWN = {
 }
 
 
-def banner(key, idea, scope="", colours="", width=1200, height=320, radius=36):
-    """scope keeps the moves of many banners on one page apart."""
+def banner(
+    key, idea, scope="", colours="", width=1200, height=320, radius=36, foot=None
+):
+    """scope keeps the moves of many banners on one page apart, foot is the radius at the bottom."""
+    foot = radius if foot is None else foot
     _, _, draw, view, *_ = idea
     x, y, wide, high = map(float, view.split())
     scale = min(960 / wide, 268 / high)
@@ -63,5 +66,5 @@ def banner(key, idea, scope="", colours="", width=1200, height=320, radius=36):
     colours = f' style="{colours}"' if colours else ""
     return (
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" role="img" aria-label="tgrtmp"{colours}>'
-        f'{css}<rect width="{width}" height="{height}" rx="{radius}" fill="var(--ground)"/><g transform="{move}">{draw()}</g></svg>'
+        f'{css}<path fill="var(--ground)" d="M{radius} 0H{width - radius}a{radius} {radius} 0 0 1 {radius} {radius}V{height - foot}a{foot} {foot} 0 0 1-{foot} {foot}H{foot}a{foot} {foot} 0 0 1-{foot}-{foot}V{radius}a{radius} {radius} 0 0 1 {radius}-{radius}Z"/><g transform="{move}">{draw()}</g></svg>'
     )

@@ -26,7 +26,7 @@ Leave space around the logo, at least a quarter of its height on every side. Do 
 
 ## Animation
 
-<img src="../assets/brand/readme.svg" alt="The paper plane flies in beside the name tgrtmp" width="1200" height="320">
+<img style="border-radius: 18px" src="../assets/brand/readme.svg" alt="The paper plane flies in beside the name tgrtmp" width="1200" height="320">
 
 It is one [SVG](assets/brand/readme.svg) file that works in a README. People who turned motion off see it standing still.
 

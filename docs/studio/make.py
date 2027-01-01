@@ -15,7 +15,6 @@ from pathlib import Path
 from banner import banner
 from ideas import IDEAS
 from palettes import PALETTES, style
-from shapes import plane
 
 IDEA = "eyes"
 PALETTE = "violet"
@@ -111,32 +110,22 @@ def icon(draw, view, colours, radius=0.24, room=0.74):
     )
 
 
-def button(draw, view, colours):
-    """The donate button: the mark brings the cup of cupofgram.pages.dev."""
-    x, y, width, height = map(float, view.split())
-    scale = 92 / max(width, height)
-    move = f"{364 - (x + width / 2) * scale:.1f} {56 - (y + height / 2) * scale:.1f}"
-    words = (Path(__file__).with_name("button.txt")).read_text(encoding="utf-8").strip()
-    cup = (
-        '<g class="cup"><g transform="translate(396 50) scale(.62)">'
-        '<path fill="none" stroke="var(--ground)" stroke-width="22" d="M70 28h9a12 12 0 0 1 0 24H64"/>'
-        '<path fill="#fff" stroke="var(--ground)" stroke-width="14" stroke-linejoin="round" paint-order="stroke" '
-        'd="M6 24Q6 17 13 17L67 17Q74 17 74 24L74 47Q74 50 72.6 52.4L56.6 79.6Q54 84 48.9 84L31.1 84Q26 84 23.4 79.6L7.4 52.4Q6 50 6 47Z"/>'
-        '<path fill="none" stroke="#fff" stroke-width="8" d="M70 28h9a12 12 0 0 1 0 24H69"/>'
-        f"{plane(40, 48, 44, 'body')}</g></g>"
-    )
+def button(colours):
+    """The donate button: the cup of cupofgram.pages.dev. It sits right under the banner."""
+    words = Path(__file__).with_name("button.txt").read_text(encoding="utf-8").strip()
     css = (
         "@media (prefers-reduced-motion:no-preference){"
-        ".who{animation:fly 5s ease-in-out infinite}.cup{animation:lift 5s ease-in-out infinite}"
-        ".eyes{transform-box:fill-box;transform-origin:center;animation:blink 5s infinite}}"
-        "@keyframes fly{50%{transform:translate(3px,-4px)}}"
-        "@keyframes lift{0%,48%,78%,100%{transform:none}56%,70%{transform:translate(0,-9px)}}"
-        "@keyframes blink{0%,54%,72%,100%{transform:none}58%,68%{transform:scaleY(.18)}}"
+        ".cup{transform-origin:40px 84px;animation:sip 5s ease-in-out infinite}}"
+        "@keyframes sip{0%,48%,78%,100%{transform:none}56%,70%{transform:translate(2px,-6px) rotate(-12deg)}}"
     )
     body = (
-        '<rect x="1" y="1" width="1198" height="114" rx="35" fill="var(--ground)" stroke="var(--rail)" stroke-width="2"/>'
-        f'<g class="who"><g transform="translate({move}) scale({scale:.4f})">{draw()}</g></g>{cup}'
-        f'<path fill="#fff" transform="translate(28 0)" d="{words}"/>'
+        '<path fill="var(--ground)" stroke="var(--rail)" stroke-width="2" '
+        'd="M10 1H1190A9 9 0 0 1 1199 10V88A27 27 0 0 1 1172 115H28A27 27 0 0 1 1 88V10A9 9 0 0 1 10 1Z"/>'
+        '<g transform="translate(320 10) scale(.96)"><g class="cup">'
+        '<path fill="none" stroke="#fff" stroke-width="8" d="M70 28h9a12 12 0 0 1 0 24H64"/>'
+        '<path fill="#fff" d="M6 24Q6 17 13 17H67Q74 17 74 24V47.28Q74 50 72.62 52.35L56.61 79.56Q54 84 48.85 84H31.15Q26 84 23.39 79.56L7.38 52.35Q6 50 6 47.28Z"/>'
+        '<path fill="var(--body)" d="M38.11 30.96Q40 25 41.89 30.96L44.88 40.4Q45.29 41.71 46.6 42.12L56.04 45.11Q62 47 56.04 48.89L46.6 51.88Q45.29 52.29 44.88 53.6L41.89 63.04Q40 69 38.11 63.04L35.12 53.6Q34.71 52.29 33.4 51.88L23.96 48.89Q18 47 23.96 45.11L33.4 42.12Q34.71 41.71 35.12 40.4Z"/>'
+        f'</g></g><path fill="#fff" transform="translate(430 73)" d="{words}"/>'
     )
     return (
         '<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="116" viewBox="0 0 1200 116" '
@@ -175,8 +164,9 @@ def brand(browser):
         f"{NAME}-mark.svg": named(mark(), mark_view, light),
         f"{NAME}-icon.svg": icon(mark, mark_view, ground),
         f"{NAME}-avatar.svg": icon(mark, mark_view, ground, radius=0, room=0.64),
-        "readme.svg": solid(banner(IDEA, IDEAS[IDEA]), ground) + "\n",
-        "readme-button.svg": button(mark, mark_view, dark),
+        "readme.svg": solid(banner(IDEA, IDEAS[IDEA], radius=28, foot=10), ground)
+        + "\n",
+        "readme-button.svg": button(dark),
     }
     for name, text in still.items():
         folder.joinpath(name).write_text(text, encoding="utf-8")
