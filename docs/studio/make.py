@@ -15,6 +15,7 @@ from pathlib import Path
 from banner import banner
 from ideas import IDEAS
 from palettes import PALETTES, style
+from shapes import at, eyes, fill
 
 IDEA = "eyes"
 PALETTE = "violet"
@@ -111,21 +112,33 @@ def icon(draw, view, colours, radius=0.24, room=0.74):
 
 
 def button(colours):
-    """The donate button: the cup of cupofgram.pages.dev. It sits right under the banner."""
+    """The donate button: the plane drinks from the cup of cupofgram.pages.dev. It sits right under the banner."""
     words = Path(__file__).with_name("button.txt").read_text(encoding="utf-8").strip()
     css = (
         "@media (prefers-reduced-motion:no-preference){"
+        ".eyes{transform-box:fill-box;transform-origin:center;animation:blink 5s infinite}"
         ".cup{transform-origin:40px 84px;animation:sip 5s ease-in-out infinite}}"
-        "@keyframes sip{0%,48%,78%,100%{transform:none}56%,70%{transform:translate(2px,-6px) rotate(-12deg)}}"
+        "@keyframes blink{0%,54%,72%,100%{transform:none}58%,68%{transform:scaleY(.18)}}"
+        "@keyframes sip{0%,48%,78%,100%{transform:none}56%,70%{transform:translate(-13px,-11px) rotate(-16deg)}}"
     )
+    # Not quite the logo: the eyes sit higher to make room for the cup, which hides the cut corner
+    who = (
+        fill("M96 -62L-30 28L-24 82L8 46Z", "deep", 8)
+        + fill("M96 -62L-104 0L-30 30L-4 40L40 68L61 68Z", "body", 10)
+        + at(38, -14, eyes(-12.8, 0, 25.6))
+    )
+    cup = "M6 24Q6 17 13 17H67Q74 17 74 24V47.28Q74 50 72.62 52.35L56.61 79.56Q54 84 48.85 84H31.15Q26 84 23.39 79.56L7.38 52.35Q6 50 6 47.28Z"
+    handle = "M70 28h9a12 12 0 0 1 0 24H64"
     body = (
         '<path fill="var(--ground)" stroke="var(--rail)" stroke-width="2" '
         'd="M10 1H1190A9 9 0 0 1 1199 10V88A27 27 0 0 1 1172 115H28A27 27 0 0 1 1 88V10A9 9 0 0 1 10 1Z"/>'
-        '<g transform="translate(320 10) scale(.96)"><g class="cup">'
-        '<path fill="none" stroke="#fff" stroke-width="8" d="M70 28h9a12 12 0 0 1 0 24H64"/>'
-        '<path fill="#fff" d="M6 24Q6 17 13 17H67Q74 17 74 24V47.28Q74 50 72.62 52.35L56.61 79.56Q54 84 48.85 84H31.15Q26 84 23.39 79.56L7.38 52.35Q6 50 6 47.28Z"/>'
+        f'<g transform="translate(40.6 6) scale(.9)">{at(358, 52, who, 0, 0.68)}'
+        '<g transform="translate(382 62) scale(.52)"><g class="cup">'
+        f'<path fill="none" stroke="var(--ground)" stroke-width="31" d="{handle}"/>'
+        f'<path fill="var(--ground)" stroke="var(--ground)" stroke-width="23" stroke-linejoin="round" d="{cup}"/>'
+        f'<path fill="none" stroke="#fff" stroke-width="8" d="{handle}"/><path fill="#fff" d="{cup}"/>'
         '<path fill="var(--body)" d="M38.11 30.96Q40 25 41.89 30.96L44.88 40.4Q45.29 41.71 46.6 42.12L56.04 45.11Q62 47 56.04 48.89L46.6 51.88Q45.29 52.29 44.88 53.6L41.89 63.04Q40 69 38.11 63.04L35.12 53.6Q34.71 52.29 33.4 51.88L23.96 48.89Q18 47 23.96 45.11L33.4 42.12Q34.71 41.71 35.12 40.4Z"/>'
-        f'</g></g><path fill="#fff" transform="translate(430 73)" d="{words}"/>'
+        f'</g></g></g><path fill="#fff" transform="translate(448 73)" d="{words}"/>'
     )
     return (
         '<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="116" viewBox="0 0 1200 116" '
