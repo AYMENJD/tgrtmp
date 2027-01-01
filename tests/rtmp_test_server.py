@@ -36,6 +36,8 @@ class RtmpTestServer:
         *,
         refuse_connect=False,
         refuse_publish=False,
+        hang_up_on=None,
+        ignore=None,
         ping=False,
         chunk_size=None,
         close_after_media=None,
@@ -43,6 +45,8 @@ class RtmpTestServer:
     ):
         self.refuse_connect = refuse_connect
         self.refuse_publish = refuse_publish
+        self.ignore = ignore  # Never answer this command.
+        self.hang_up_on = hang_up_on  # Close instead of answering this command.
         self.ping = ping
         self.chunk_size = chunk_size  # Announce a Set Chunk Size when set.
         self.close_after_media = close_after_media
@@ -183,6 +187,11 @@ class RtmpTestServer:
                 name = values[0]
                 txn = values[1]
                 self.commands.append((name, values[2:]))
+                if name == self.ignore:
+                    return
+                if name == self.hang_up_on:
+                    self._sock.shutdown(socket.SHUT_RDWR)
+                    return
                 if name == "connect":
                     if self.refuse_connect:
                         send_message(

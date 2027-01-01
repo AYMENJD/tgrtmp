@@ -5,10 +5,11 @@ import time
 import weakref
 
 
-from ._core import Publisher, Relay, Source, connect
+from ._core import Connector, Publisher, RefusedError, Relay, Source
 from .client import (
     ZERO_MEDIA,
     _connected_message,
+    _retry_message,
     _trailing_index,
     _versions_message,
 )
@@ -163,16 +164,126 @@ def _stop_at_exit(ref):
     player._src = None
     player._relay = None
     player._client = None
+    player._connector = None
     player._pub = None
     player._thread = None
 
 
-class Player:
-    """Publishes a file-like source with player controls.
+class _Window:
+    """The rolling window of one live source: a thread of its own reads the
+    source into it, so a pause holds its point while the live edge moves on.
+    Past `cap` bytes the oldest ones go."""
 
-    Prefer :func:`publish`, which accepts paths and live sources directly.
-    The worker thread starts immediately; every control is safe to call from
-    any thread.
+    def __init__(self, source, cap, log):
+        self._source = source
+        self._cap = cap
+        self._log = log
+
+        self._chunks = collections.deque()  # What the player did not read yet.
+        self._bytes = 0
+        self._cond = threading.Condition()
+        self._eof = False
+        self._error = None
+        self._closed = False
+        self._fell_behind = False
+
+        self._start()
+
+    def _start(self):
+        self._thread = threading.Thread(target=self._fill, daemon=True)
+        self._thread.start()
+
+    def __len__(self):
+        with self._cond:
+            return self._bytes
+
+    def close(self):
+        """Ends the thread, after the read it is in. The source stays open."""
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+
+    def read(self):
+        """Up to CHUNK bytes, waited for; empty at the end of the source."""
+        with self._cond:
+            if self._thread is None:
+                self._start()  # The source failed before: try it again.
+
+            while not self._chunks:
+                if self._error is not None:
+                    error, self._error = self._error, None
+                    self._thread = None
+
+                    raise error
+
+                if self._eof or self._closed:
+                    return b""
+
+                self._cond.wait(0.5)
+
+            fell_behind, self._fell_behind = self._fell_behind, False
+
+            parts = []
+            want = CHUNK
+
+            while want > 0 and self._chunks:
+                chunk = self._chunks[0]
+                take = chunk[:want]
+
+                parts.append(take)
+                want -= len(take)
+
+                if len(take) == len(chunk):
+                    self._chunks.popleft()
+                else:
+                    self._chunks[0] = chunk[len(take) :]
+
+                self._bytes -= len(take)
+
+        if fell_behind:
+            self._log(
+                f"the pause outlived the rolling window "
+                f"({self._cap} bytes); continuing from the "
+                f"buffered past"
+            )
+
+        return b"".join(parts)
+
+    def _fill(self):
+        while not self._closed:
+            chunk, error = b"", None
+
+            try:
+                chunk = _read(self._source, 65536)
+            except Exception as failure:
+                error = failure
+
+            with self._cond:
+                self._cond.notify_all()
+
+                if error is not None:
+                    self._error = error
+
+                    return
+
+                if not chunk:
+                    self._eof = True
+
+                    return
+
+                self._chunks.append(chunk)
+                self._bytes += len(chunk)
+
+                while self._bytes > self._cap and len(self._chunks) > 1:
+                    self._bytes -= len(self._chunks.popleft())
+                    self._fell_behind = True
+
+
+class Player:
+    """A livestream that runs in the background, with the controls of a player.
+
+    `publish` makes one. It starts at once in a thread of its own, and every method can
+    be called from any thread, also from the callbacks.
     """
 
     def __init__(
@@ -202,6 +313,44 @@ class Player:
         send_timeout=15.0,
         log=None,
     ):
+        """Start publishing. Prefer `publish`, which also takes a path.
+
+        Args:
+            source (file): An open binary file, or anything with a `read(size)` method.
+            url (str): The server URL, such as `rtmps://dc4-1.rtmp.t.me/s/`.
+            key (str): The stream key.
+            verify_tls (bool): Check the certificate of the server, and that it is for
+                its name.
+            connect_timeout (float): Seconds to wait for the connection.
+            command_timeout (float): Seconds to wait for each answer while the stream is
+                set up.
+            reconnect_delay (float): Seconds before the first try after a drop. Each
+                failed try doubles it.
+            max_reconnect_delay (float): The longest wait between two tries, in seconds.
+                A connection that lasted this long also sets the wait back to
+                `reconnect_delay`.
+            lookahead_ms (int): How far ahead of its time a frame is read and queued, in
+                milliseconds.
+            wait_video_ms (int): How long the sound waits for the first picture of a new
+                connection, in milliseconds.
+            freeze_interval (float): Seconds between two still pictures while the player
+                is paused, or after the last frame.
+            loop (bool | "all"): `True` repeats the file, `"all"` repeats the whole
+                playlist.
+            window_bytes (int): What `publish` calls `buffer_size`. It is for the live
+                sources, also for those in the playlist. Files need none.
+            playlist (iterable): What to play after the first source, on the same
+                connection.
+            on_connection (callable): Called as `on_connection(player, connected)` when
+                the connection is up, and again when it is gone.
+            on_media_end (callable): Called as `on_media_end(player)` when a source was
+                read to its end, or had to be skipped. Not called between the rounds of
+                `loop=True`.
+            send_timeout (float): Seconds the server may accept no data before the
+                connection counts as dropped.
+            log (callable): Called with a line of text for each event and warning.
+                `print` works.
+        """
         if loop not in (True, False, "all"):
             raise ValueError("loop is True, False, or 'all'")
 
@@ -242,6 +391,7 @@ class Player:
         # stream timeline, and keeps the position within the source.
         self._relay = Relay(self._pub)
         self._client = None
+        self._connector = Connector()  # Lets stop() end a connection attempt.
         self._managed_source = False  # publish() sets this for paths it opened.
 
         self._lock = threading.Lock()
@@ -251,22 +401,18 @@ class Player:
         self._eof = False
         self._hold_eof = False
         self._error = None
+        self._refused = None
 
-        # The rolling window (live sources only): a reader thread drains the
-        # non-seekable source into it, so a pause holds its point while the
-        # live edge moves on. The queue holds the unconsumed bytes.
+        # Whether a source gave frames so far, and how many could not be
+        # published since the last one that did.
+        self._good = False
+        self._bad = 0
+        self._bad_error = None
+
+        # The rolling window of the source that plays, when it is a live one.
         self._window_cap = int(window_bytes)
-        self._window = collections.deque()
-        self._window_bytes = 0
-        self._window_cond = threading.Condition()
-        self._window_eof = False
-        self._window_error = None
-        self._fell_behind = False
-        self._reader = None
-
-        if self._window_cap > 0:
-            self._reader = threading.Thread(target=self._fill_window, daemon=True)
-            self._reader.start()
+        self._window = None
+        self._open_window()
 
         # Rolling samples of (monotonic, bytes_sent) for the bitrate estimate.
         self._stat_lock = threading.Lock()
@@ -296,23 +442,27 @@ class Player:
 
     @property
     def position(self):
-        """Seconds into the source (freezes while paused)."""
+        """Seconds into the current source.
+
+        It stands still while the player is paused.
+        """
         return self._relay.position_ms / 1000.0
 
     @property
     def paused(self):
+        """Whether `pause()` holds the picture."""
         with self._lock:
             return not self._playing
 
     @property
     def muted(self):
+        """Whether `mute()` holds back the sound."""
         with self._lock:
             return self._muted
 
     @property
     def stopped(self):
-        """Whether the player has ended: stop() was called, or the worker
-        exited (a failed source, a given-up connection)."""
+        """Whether the player is over, by `stop()` or by an error."""
         with self._lock:
             if self._stopped:
                 return True
@@ -321,40 +471,54 @@ class Player:
 
     @property
     def error(self):
-        """The fault that ended the session, if any."""
+        """What ended the player, as text, or `None`.
+
+        A connection that is being retried is not an error.
+        """
         return self._error
 
     @property
+    def refused(self):
+        """Why the server did not take the stream at the last try, as text, or `None`.
+
+        A wrong stream key shows here. The player goes on trying, because a server can
+        also refuse for a moment after a drop.
+        """
+        return self._refused
+
+    @property
     def connected(self):
-        """Whether a session is live right now."""
+        """Whether the server is connected right now."""
         return self._connected
 
     @property
     def window_bytes(self):
-        """Bytes buffered in the rolling window (when one is configured; else None)."""
-        if self._reader is None:
-            return None
+        """Bytes waiting in the window of a live source. `None` without a window."""
+        window = self._window
 
-        with self._window_cond:
-            return self._window_bytes
+        return None if window is None else len(window)
 
     @property
     def publisher(self):
-        """The underlying Publisher (advanced)."""
+        """The `Publisher` below this player."""
         return self._pub
 
     @property
     def playlist(self):
-        """The playlist backing this player, for display: ``index`` (the
-        playing item, None before it starts), ``items``, ``len()`` and
-        indexing. Control the queue with the Player's own methods."""
+        """The playlist, to look at. It has `items`, `index`, `len()` and `playlist[i]`.
+
+        `index` is the item that plays now, and `None` while the first source does,
+        which is not one of the items. Change the playlist with the methods of the
+        player.
+        """
         return self._playlist
 
     @property
     def loop(self):
-        """True repeats the current file, ``"all"`` cycles the queue, False
-        plays each media once. Safe to change mid-stream: it takes effect
-        at the next end of media."""
+        """What repeats: `True` for the file, `"all"` for the playlist, `False` for none.
+
+        It can be changed at any time and counts from the next end of a source.
+        """
         return self._loop
 
     @loop.setter
@@ -371,32 +535,40 @@ class Player:
         self._loop = value
 
     def pause(self):
+        """Hold the picture.
+
+        Viewers see a still image without sound, and the connection stays up.
+        """
         with self._lock:
             self._playing = False
 
     def play(self):
+        """Go on from where `pause()` stopped."""
         with self._lock:
             self._playing = True
 
     def mute(self):
+        """Hold back the sound. The picture goes on."""
         with self._lock:
             self._muted = True
             self._relay.set_muted(True)
 
     def unmute(self):
+        """Bring back the sound."""
         with self._lock:
             self._muted = False
             self._relay.set_muted(False)
 
     def play_next(self, source):
-        """Plays ``source`` right after the current media, ahead of anything
-        already queued.
+        """Put a source right after the current one, before everything that waits.
 
-        Accepts a path, an open binary file, or a live byte stream, exactly
-        like :func:`publish`. The stream timeline continues past the
-        previous media, so viewers never see a rewind, and the switch rides
-        the same connection. A player repeating one file (``loop=True``)
-        rejects queueing.
+        Args:
+            source (str | PathLike | file): A path, an open file or a live source, as
+                for `publish`.
+
+        Raises:
+            RuntimeError: The player is over.
+            ValueError: The player repeats one file with `loop=True`.
         """
         if self.stopped:
             raise RuntimeError("the player has ended; there is nothing left to feed")
@@ -409,8 +581,18 @@ class Player:
         self._playlist.insert_next(source)
 
     def add(self, source):
-        """Appends ``source`` to the playlist and returns its index; it
-        plays after everything already queued."""
+        """Put a source at the end of the playlist.
+
+        Args:
+            source (str | PathLike | file): A path, an open file or a live source, as
+                for `publish`.
+
+        Returns:
+            The index of the new item.
+
+        Raises:
+            ValueError: The player repeats one file with `loop=True`.
+        """
         if self._loop is True:
             raise ValueError(
                 "the player repeats one file (loop=True); queued items would never play"
@@ -419,26 +601,46 @@ class Player:
         return self._playlist.add(source)
 
     def remove(self, index):
-        """Removes the pending item at ``index``. The playing item cannot
-        be removed."""
+        """Take a waiting item out of the playlist.
+
+        Args:
+            index (int): Its place in `player.playlist.items`.
+
+        Raises:
+            IndexError: There is no such item.
+            ValueError: The item is playing now.
+        """
         self._playlist.remove(index)
 
     def remove_next(self):
-        """Drops the item that would play next; True when one was dropped."""
+        """Take out the item that would play next.
+
+        Returns:
+            Whether there was one.
+        """
         return self._playlist.remove_next()
 
     def move(self, index, to):
-        """Moves a pending item to another pending position."""
+        """Move a waiting item to another place in the playlist.
+
+        Args:
+            index (int): Where it is.
+            to (int): Where it goes.
+        """
         self._playlist.move(index, to)
 
     def clear(self):
-        """Removes every pending item; the playing media finishes alone."""
+        """Take out everything that waits. The current source plays to its end."""
         self._playlist.clear()
 
     def next(self):
-        """Finishes the current media early and starts the next playlist
-        item on the same connection. False when nothing is queued, and the
-        current media keeps playing.
+        """Leave the current source and start the next one, on the same connection.
+
+        Returns:
+            `False` when nothing waits. The current source then goes on.
+
+        Raises:
+            RuntimeError: The player is over, and something still waits.
         """
         if not self.has_next():
             return False
@@ -452,21 +654,28 @@ class Player:
         return True
 
     def has_next(self):
-        """Whether :meth:`next` would switch right now."""
+        """Whether `next()` has something to switch to."""
         return self._playlist._has_next(self._loop == "all")
 
     def stop(self):
+        """End the livestream and close the connection.
+
+        Calling it again does nothing.
+        """
         with self._lock:
             if self._stopped:
                 return
 
             self._stopped = True
 
-        with self._window_cond:
-            self._window_cond.notify_all()
+        window = self._window
 
-        # Nothing more will be sent: this releases a worker that waits for the
-        # pacer or for a connection that accepts no data.
+        if window is not None:
+            window.close()
+
+        # Nothing more will be sent: this releases a worker that waits for a
+        # connection, for the pacer, or for a server that accepts no data.
+        self._connector.cancel()
         self._pub.detach()
 
         # The callbacks run on the worker thread itself, so stop() may be
@@ -487,45 +696,57 @@ class Player:
 
     @property
     def frames_sent(self):
+        """Audio and video frames sent so far.
+
+        The few messages that describe the stream count too.
+        """
         return self._pub.frames_sent
 
     @property
     def video_frames_sent(self):
+        """Video frames sent so far."""
         return self._pub.video_frames_sent
 
     @property
     def bytes_sent(self):
+        """Bytes of audio and video sent so far."""
         return self._pub.bytes_sent
 
     @property
     def frames_dropped(self):
+        """Frames that were not sent. Those before the first keyframe count too."""
         return self._pub.frames_dropped
 
     @property
     def warnings(self):
+        """How many warnings there were. Their text goes to `log`."""
         return self._pub.warnings
 
     @property
     def av_skew_ms(self):
-        """The stream skew of the audio timeline against the video one, in ms."""
+        """How far sound and picture are apart on the stream, in milliseconds."""
         return self._pub.av_skew_ms
 
     @property
     def backlog_ms(self):
-        """How far the oldest queued frame is past its send time, in ms.
-        Near zero is healthy; growth means the connection cannot carry the
-        stream as fast as the source produces it."""
+        """How late the oldest waiting frame is, in milliseconds.
+
+        It is near zero on a healthy connection. When it grows, the upload is too slow
+        for the video.
+        """
         return self._pub.backlog_ms
 
     @property
     def send_blocked_ms(self):
-        """Cumulative time spent inside socket sends, in ms: grows fast on
-        a slow connection."""
+        """Milliseconds spent sending in total. It grows fast on a slow connection."""
         return self._pub.send_blocked_ms
 
     @property
     def bitrate_kbps(self):
-        """Stream throughput in kbit/s, averaged over the last ~10 seconds."""
+        """The upload of the last ten seconds or so, in kbit/s.
+
+        It is measured between the times you read it.
+        """
         now = time.monotonic()
 
         with self._stat_lock:
@@ -548,7 +769,7 @@ class Player:
 
     @property
     def stats(self):
-        """One snapshot for dashboards: state, position, throughput, counters."""
+        """The state and all the numbers of the player, as one dictionary."""
         return {
             "position": self.position,
             "paused": self.paused,
@@ -566,6 +787,7 @@ class Player:
             "backlog_ms": self.backlog_ms,
             "send_blocked_ms": self.send_blocked_ms,
             "error": self.error,
+            "refused": self.refused,
         }
 
     def _run(self):
@@ -599,10 +821,10 @@ class Player:
                     ):
                         delay = self._reconnect_delay
 
-                    self.log(
-                        f"The RTMP connection dropped ({error}); retrying in "
-                        f"{delay:.0f} seconds..."
-                    )
+                    refused = isinstance(error, RefusedError)
+                    self._refused = str(error) if refused else None
+
+                    self.log(_retry_message(error, delay))
 
                     if not self._sleep(delay):
                         return
@@ -620,6 +842,9 @@ class Player:
 
             if self._client is not None:
                 self._client.close()
+
+            if self._window is not None:
+                self._window.close()
 
     def _sleep(self, seconds):
         until = time.monotonic() + seconds
@@ -662,7 +887,7 @@ class Player:
 
         started = time.monotonic()
 
-        client = connect(
+        client = self._connector.connect(
             url,
             key,
             verify_tls=self._verify_tls,
@@ -672,6 +897,7 @@ class Player:
         )
 
         self._connected_at = time.monotonic()
+        self._refused = None
         elapsed_ms = (self._connected_at - started) * 1000.0
 
         self._client = client
@@ -746,6 +972,9 @@ class Player:
                 if self._eof and self._switch():
                     continue
 
+                if self._nothing_plays():
+                    raise _Permanent(self._bad_error)
+
                 if not self._relay.hold(int(self._freeze_interval * 1000)):
                     time.sleep(0.1)
 
@@ -755,39 +984,25 @@ class Player:
 
                 continue
 
-            chunk = self._next_chunk()
+            try:
+                fed = self._feed_next()
 
-            if not chunk:
-                self._src.finish()
+            except OSError:
+                raise
 
-                if not self._relay.saw_media:
-                    raise _Permanent(ZERO_MEDIA)
-
-                if self._loop is True and self._restart():
-                    continue
-
-                self._eof = True
-
+            except Exception as error:
                 if self._stopped:
-                    continue
+                    return
 
-                self._fire_media_end()
+                if client.is_closed:
+                    raise ConnectionError(str(error)) from error
 
-                if not self._stopped:
-                    self._switch()
+                self._skip_bad(error)
 
                 continue
 
-            if self._feed_pos is not None:
-                self._src.feed_at(chunk, self._feed_pos)
-                self._feed_pos += len(chunk)
-
-            else:
-                self._src.feed(chunk)
-
-                if self._opening:
-                    self._opening = False
-                    self._prime(chunk)
+            if not fed:
+                continue
 
             sent = self._pub.frames_sent
             if sent != sent_mark:
@@ -817,6 +1032,47 @@ class Player:
             else:
                 backpressure_since = None
 
+    def _feed_next(self):
+        """Feeds the next chunk of the source; False when it was at its end."""
+        chunk = self._next_chunk()
+
+        if not chunk:
+            self._src.finish()
+
+            if not self._relay.saw_media:
+                raise _Permanent(ZERO_MEDIA)
+
+            self._good = True
+            self._bad = 0
+
+            if self._loop is True and self._restart():
+                return False
+
+            self._eof = True
+
+            if self._stopped:
+                return False
+
+            self._fire_media_end()
+
+            if not self._stopped:
+                self._switch()
+
+            return False
+
+        if self._feed_pos is not None:
+            self._src.feed_at(chunk, self._feed_pos)
+            self._feed_pos += len(chunk)
+
+        else:
+            self._src.feed(chunk)
+
+            if self._opening:
+                self._opening = False
+                self._prime(chunk)
+
+        return True
+
     def _switch(self):
         """Moves on to the next media of the queue; False when none is left.
         An item that does not open costs a log line, not the stream."""
@@ -828,12 +1084,57 @@ class Player:
 
             try:
                 self._install(source)
-            except OSError as error:
-                self.log(f"error: skipping a queued media: {error}")
+            except (OSError, ValueError) as error:
+                self._count_bad(error)
+
+                if self._eof:
+                    self._fire_media_end()
+
+                if self._stopped:
+                    return False
             else:
                 return True
 
         return False
+
+    def _count_bad(self, error):
+        self._bad += 1
+        self._bad_error = str(error) or type(error).__name__
+
+        self.log(f"error: skipping a queued media: {self._bad_error}")
+
+    def _nothing_plays(self):
+        """True when no source gave a frame so far, and none is left to try."""
+        return (
+            self._bad > 0
+            and not self._good
+            and (self._bad > len(self._playlist) or not self.has_next())
+        )
+
+    def _skip_bad(self, error):
+        """The source can not be published: the next one takes its place. Only
+        a first source with nothing behind it ends the player."""
+        if self._playlist.index is None and not self.has_next():
+            raise error
+
+        if self._relay.saw_media:
+            self._good = True
+            self._bad = 0
+
+        self._count_bad(error)
+
+        with self._lock:
+            self._eof = True
+
+        self._fire_media_end()
+
+        if self._nothing_plays():
+            raise _Permanent(self._bad_error)
+
+        # A queue of nothing but bad media goes round at the pace of the stills.
+        if self._bad > 1:
+            self._relay.hold(int(self._freeze_interval * 1000))
+            self._sleep(self._freeze_interval)
 
     def _install(self, source):
         """Swaps in a new source and starts its pass; the connection stays
@@ -848,6 +1149,7 @@ class Player:
         self._source = source
         self._managed_source = managed
 
+        self._open_window()
         self._begin_pass()
 
         if old_managed:
@@ -857,6 +1159,18 @@ class Player:
                 pass
 
         self.log("Switching to the next media")
+
+    def _open_window(self):
+        """Gives a live source its window, and ends the one before."""
+        if self._window is not None:
+            self._window.close()
+            self._window = None
+
+        if self._window_cap > 0 and not _seekable(self._source):
+            self._window = _Window(self._source, self._window_cap, self._say)
+
+    def _say(self, message):
+        self.log(message)
 
     def _begin_pass(self):
         """Starts the source from its beginning, with a demuxer of its own;
@@ -875,7 +1189,7 @@ class Player:
     def _prime(self, head):
         """An MP4 with its index at the end plays from that: the demuxer gets
         it now, and the media from the start by absolute offsets."""
-        if self._reader is not None:
+        if self._window is not None:
             return
 
         index = _trailing_index(self._source, head)
@@ -892,7 +1206,7 @@ class Player:
     def _restart(self):
         try:
             self._source.seek(0)
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, AttributeError) as error:
             self.log(
                 f"warning: the source cannot loop ({error}); holding the last frame"
             )
@@ -926,81 +1240,23 @@ class Player:
 
             return chunk
 
-        if self._reader is None:
-            return self._source.read(CHUNK)
+        if self._window is None:
+            return _read(self._source, CHUNK)
 
-        with self._window_cond:
-            while not self._window:
-                if self._window_error is not None:
-                    raise OSError(f"the source failed: {self._window_error}")
+        return self._window.read()
 
-                if self._window_eof or self._stopped:
-                    return b""
 
-                self._window_cond.wait(0.5)
+def _read(source, size):
+    """Reads the source of a user. Whatever a network library raises is an
+    OSError here, which is worth another try; a mistake in the code is not."""
+    try:
+        return source.read(size)
+    except (OSError, ValueError, TypeError, AttributeError):
+        raise
+    except Exception as error:
+        name = type(error).__name__
 
-            if self._fell_behind:
-                self._fell_behind = False
-
-                self.log(
-                    f"the pause outlived the rolling window "
-                    f"({self._window_cap} bytes); continuing from the "
-                    f"buffered past"
-                )
-
-            parts = []
-            want = CHUNK
-
-            while want > 0 and self._window:
-                chunk = self._window[0]
-                take = chunk[:want]
-
-                parts.append(take)
-                want -= len(take)
-
-                if len(take) == len(chunk):
-                    self._window.popleft()
-                else:
-                    self._window[0] = chunk[len(take) :]
-
-                self._window_bytes -= len(take)
-
-            return b"".join(parts)
-
-    def _fill_window(self):
-        try:
-            while not self._stopped:
-                try:
-                    chunk = self._source.read(65536)
-                except Exception as error:
-                    with self._window_cond:
-                        self._window_error = error
-                        self._window_cond.notify_all()
-
-                    return
-
-                if not chunk:
-                    with self._window_cond:
-                        self._window_eof = True
-                        self._window_cond.notify_all()
-
-                    return
-
-                with self._window_cond:
-                    self._window.append(chunk)
-                    self._window_bytes += len(chunk)
-
-                    while (
-                        self._window_bytes > self._window_cap and len(self._window) > 1
-                    ):
-                        self._window_bytes -= len(self._window.popleft())
-                        self._fell_behind = True
-
-                    self._window_cond.notify_all()
-
-        finally:
-            with self._window_cond:
-                self._window_cond.notify_all()
+        raise OSError(f"the source failed: {name}: {error}") from error
 
 
 def _seekable(source):
@@ -1013,50 +1269,39 @@ def _seekable(source):
 
 
 def publish(source, url, key, *, buffer_size=0, log=None, **options) -> Player:
-    """Publish ``source`` to ``url`` with ``key`` and hand back a Player.
+    """Publish a video to an RTMP(S) livestream.
 
-    The source can be a path, an open binary file, or a live byte stream
-    (any ``.read(n)`` handle that only grows, such as a downloader's output).
+    It returns at once, and the livestream runs in the background until `stop()` or the
+    end of the program.
 
-    A live source cannot be paused from the outside; it keeps producing.
-    By default (``buffer_size=0``) nothing is buffered: pause freezes the
-    picture, and resume jumps to the live edge. Give ``buffer_size`` some
-    bytes and the source is drained into a rolling window instead, so a
-    pause holds its point while the live edge keeps filling it, like a DVR.
+    Args:
+        source (str | PathLike | file): A path, an open binary file, or a live source:
+            anything with a `read(size)` method that returns bytes.
+        url (str): The server URL, such as `rtmps://dc4-1.rtmp.t.me/s/`.
+        key (str): The stream key.
+        buffer_size (int): For live sources, how many bytes to keep for a pause. The one
+            that plays is then read all the time. With `0` it is only read while the
+            player plays.
+        log (callable): Called with a line of text for each event and warning. `print`
+            works.
+        **options: The options of the player, listed below.
 
-    Tuning ``buffer_size``: it is how far behind the live edge you can
-    afford to be. The held time is roughly ``buffer_size / bitrate``, e.g.
-    48 MB holds about five minutes of a 1.3 Mbps stream or one minute of
-    6 Mbps. A pause that outlives the window resumes from the oldest
-    buffered data and says so in the log.
+    Returns:
+        The `Player` that controls the livestream.
 
-    With ``loop=True`` a finite source restarts from the beginning at EOF
-    instead of holding its last frame: a movie becomes an endless channel.
-    Each pass continues the same stream timeline, so viewers see one
-    uninterrupted stream; ``player.stats["loops"]`` counts the passes.
-
-    ``player.stats`` is one dict with everything a dashboard needs
-    (position, paused, muted, connected, bitrate_kbps, frames_sent, ...),
-    and ``player.bitrate_kbps`` is the stream throughput on its own.
-
-    The extra ``options`` go to the Player: ``playlist`` takes an iterable
-    of sources to play after the first one, on the same connection (queue
-    more later with ``player.play_next`` and ``player.add``);
-    ``on_media_end`` is called as ``on_media_end(player)`` when the source
-    reaches its end; ``player.next()`` skips to the next playlist item;
-    ``loop`` is True (repeat the current file; rejected when a playlist is
-    given), ``"all"`` (cycle the playlist), or False; change it mid-stream
-    with ``player.loop = ...``.
+    Raises:
+        OSError: The file can not be opened.
+        ValueError: The options do not fit together, such as `loop=True` with a
+            playlist.
     """
-    log = log or (lambda message: None)
+    managed = isinstance(source, (str, os.PathLike))
 
-    if isinstance(source, (str, os.PathLike)):
-        player = Player(open(source, "rb"), url, key, log=log, **options)
+    if managed:
+        source = open(source, "rb")
+
+    player = Player(source, url, key, window_bytes=int(buffer_size), log=log, **options)
+
+    if managed:
         player._managed_source = True
 
-        return player
-
-    if _seekable(source):
-        return Player(source, url, key, log=log, **options)
-
-    return Player(source, url, key, window_bytes=int(buffer_size), log=log, **options)
+    return player

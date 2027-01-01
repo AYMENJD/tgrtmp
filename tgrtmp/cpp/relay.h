@@ -24,12 +24,12 @@ class Relay : public FrameSink {
 
     // The next frame starts another medium (or another pass of this one): it
     // continues one millisecond past the highest timestamp fed so far,
-    // wherever its own timeline starts.
+    // wherever its own timeline starts. Until it has a picture of its own,
+    // the last one of the medium before is what hold() shows.
     void begin_pass() {
         std::lock_guard<std::mutex> lock(mutex_);
         rebase_ = true;
         saw_media_ = false;
-        keyframe_.reset();
         have_position_ = false;
     }
 

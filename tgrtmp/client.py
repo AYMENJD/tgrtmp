@@ -2,7 +2,7 @@ import os
 import time
 from urllib.parse import urlsplit
 
-from ._core import CollectorSink, Publisher, connect, openssl_version
+from ._core import CollectorSink, Publisher, RefusedError, connect, openssl_version
 from ._core import Source as _Source
 from ._version import __version__
 
@@ -109,13 +109,21 @@ _PROBE_AUDIO_BYTES = 512 * 1024
 
 
 def needs_transcode(source) -> bool:
-    """Whether ``source`` must be transcoded before it can be published.
+    """Whether a file has to be converted before it can be published.
 
-    Accepts a path or an open seekable binary file: True means the container is
-    unsupported, the video is not H.264, the audio is not AAC, or there is
-    no video track; False means it can be published as is. It samples the
-    head of the source (a few megabytes), so a pathological file that hides
-    its headers deeper than that reads as needing a transcode.
+    It reads up to 8 MB from the start of the file, and the index of an MP4. `True`
+    means that the container is not supported, that no H.264 video was found, or that
+    the file has sound but none of it is AAC.
+
+    Args:
+        source (str | PathLike | file): A path, or an open binary file that can seek.
+
+    Returns:
+        `False` when the video can be published as it is.
+
+    Raises:
+        OSError: The file can not be opened.
+        ValueError: The source can not seek, as a live source.
     """
     if isinstance(source, (str, os.PathLike)):
         handle, managed = open(source, "rb"), True
@@ -217,13 +225,28 @@ def _connected_message(url, remote, elapsed_ms):
     return f"Connected to {host}{address} in {elapsed_ms:.0f}ms"
 
 
+def _retry_message(error, delay):
+    """What a failed or lost connection says in the log."""
+    if isinstance(error, RefusedError):
+        return (
+            f"{error}. Is the stream key right, and is nothing else using it? "
+            f"Retrying in {delay:.0f} seconds..."
+        )
+
+    return f"The RTMP connection dropped ({error}); retrying in {delay:.0f} seconds..."
+
+
 def _versions_message():
     return f"tgrtmp {__version__} ({openssl_version()})"
 
 
 class SourceError(RuntimeError):
-    """The published source is broken (bad container, unsupported codec):
-    reconnecting cannot help, so :func:`stream` propagates it."""
+    """The source can not be published.
+
+    Its container or its codecs are not supported, or it is damaged.
+
+    Only `stream` raises it. A `Player` stops and has the text in `error`.
+    """
 
 
 def _read_chunks(source, size=65536):
@@ -306,23 +329,41 @@ def stream(
     stop=None,
     log=None,
 ):
-    """Publish a live source to an RTMP(S) livestream, reconnecting on drops.
+    """Publish one source and wait until it ends.
 
-    :param source: A file-like object (a path, an open file, or a live byte
-        stream handle), an iterable of byte chunks, or a callable returning
-        chunks until ``b""``.
-    :param url: The RTMP application, e.g. ``rtmps://dc4-1.rtmp.t.me/s/``.
-    :param send_timeout: Seconds the server may accept no data before the
-        connection counts as dropped.
-    :param stop: An optional zero-argument callable; when it returns True the
-        publishing stops.
-    :param log: An optional ``callable(message: str)`` for connection notices.
-    :return: The :class:`Publisher`, for its statistics.
+    It reconnects after a drop like `publish`, but has no controls.
 
-    The container of the source is auto-detected (MPEG-TS, MP4
-    faststart/fragmented, MKV/WebM); its H.264 video and AAC audio are
-    published untouched, paced to real time. Sources in other codecs are
-    rejected: Telegram's RTMP server accepts H.264 and AAC only.
+    Args:
+        source (str | PathLike | file | iterable | callable): A path, an open file, a
+            live source, an iterable of bytes, or a function that returns bytes until it
+            returns `b""`.
+        url (str): The server URL, such as `rtmps://dc4-1.rtmp.t.me/s/`.
+        key (str): The stream key.
+        verify_tls (bool): Check the certificate of the server, and that it is for its
+            name.
+        connect_timeout (float): Seconds to wait for the connection.
+        command_timeout (float): Seconds to wait for each answer while the stream is set
+            up.
+        reconnect_delay (float): Seconds before the first try after a drop. Each failed
+            try doubles it.
+        max_reconnect_delay (float): The longest wait between two tries, in seconds. A
+            connection that lasted this long also sets the wait back to
+            `reconnect_delay`.
+        lookahead_ms (int): How far ahead of its time a frame is read and queued, in
+            milliseconds.
+        send_timeout (float): Seconds the server may accept no data before the
+            connection counts as dropped.
+        stop (callable): Called again and again while it publishes. When it returns
+            `True`, the livestream ends.
+        log (callable): Called with a line of text for each event and warning. `print`
+            works.
+
+    Returns:
+        The `Publisher`, for its counters.
+
+    Raises:
+        OSError: The file can not be opened.
+        SourceError: The source can not be published.
     """
     publisher = Publisher(lookahead_ms=lookahead_ms)
 
@@ -415,10 +456,7 @@ def stream(
                 if stop is not None and stop():
                     return publisher
 
-                log(
-                    f"The RTMP connection dropped ({error}); retrying in "
-                    f"{delay:.0f} seconds..."
-                )
+                log(_retry_message(error, delay))
 
                 if stop is None:
                     time.sleep(delay)

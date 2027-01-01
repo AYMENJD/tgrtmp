@@ -3,11 +3,13 @@ restarting timelines and broken queue items; exercised over the loopback
 server with real media."""
 
 import os
+import socket
 import subprocess
 import sys
 import textwrap
 import threading
 import time
+from http.client import IncompleteRead
 
 import pytest
 
@@ -405,3 +407,258 @@ def test_a_stalled_player_reconnects(tmp_path):
     """,
         timeout=40,
     )
+
+
+class Live:
+    """A live source over a file: it reads on, and can not go back."""
+
+    def __init__(self, path, end=True):
+        self._file = open(path, "rb")
+        self._end = end
+        self.closed = False
+
+    def read(self, size):
+        data = self._file.read(min(size, 4096))
+        if not data and not self._end:
+            time.sleep(0.05)
+            self._file.seek(0)
+            return self.read(size)
+        return data
+
+    def close(self):
+        self.closed = True
+        self._file.close()
+
+
+@pytest.mark.parametrize("kind", ["ts", "mp4", "tail", "mkv"])
+def test_a_file_plays_after_a_live_source_with_a_window(server, play, clips, kind):
+    player = play(Live(clips["short"]), buffer_size=1_000_000, playlist=[clips[kind]])
+    assert player.window_bytes is not None
+    assert wait_for(lambda: player.playlist.index == 0 and player.position > 1)
+    assert player.error is None
+    assert player.window_bytes is None  # A file needs none.
+    assert len(server.sessions) == 1
+    times = [at for at, _ in video(server)]
+    assert all(0 < b - a < 500 for a, b in zip(times, times[1:])), times
+
+
+def test_every_live_source_gets_a_window_of_its_own(server, play, clips):
+    first, second = Live(clips["ts"], end=False), Live(clips["ts"], end=False)
+    player = play(first, buffer_size=200_000)
+    assert wait_for(lambda: player.position > 0.5)
+    reader = player._window._thread
+
+    player.play_next(second)
+    assert player.next()
+    assert wait_for(lambda: player.playlist.index == 0 and player.position > 0.5)
+    assert player.window_bytes is not None
+    assert wait_for(lambda: not reader.is_alive()), "the old window still reads"
+    assert not first.closed, "the source belongs to the user"
+
+    last = player._window._thread
+    player.stop()
+    assert wait_for(lambda: not last.is_alive()), "the window outlived its player"
+    assert len(server.sessions) == 1
+
+
+# A download that breaks off does not raise an OSError.
+@pytest.mark.parametrize("error", [OSError("hung up"), IncompleteRead(b"")])
+@pytest.mark.parametrize("window", [0, 10_000_000])
+def test_a_source_that_fails_once_goes_on(server, play, clips, error, window):
+    class Flaky(Live):
+        failed = False
+
+        def read(self, size):
+            if not self.failed and self._file.tell() > 40_000:
+                self.failed = True
+                raise error
+            return super().read(size)
+
+    player = play(Flaky(clips["ts"]), buffer_size=window)
+    assert wait_for(lambda: len(server.sessions) == 2)
+    before = player.video_frames_sent
+    assert wait_for(lambda: player.video_frames_sent > before + 10), "never went on"
+    assert player.error is None
+
+
+@pytest.mark.parametrize("window", [0, 10_000_000])
+def test_a_source_with_a_mistake_ends_the_player(server, play, window):
+    class Wrong:
+        def read(self, size):
+            return self.nothing
+
+    player = play(Wrong(), buffer_size=window)
+    assert wait_for(lambda: player.stopped)
+    assert "nothing" in player.error
+
+
+@pytest.fixture(scope="module")
+def broken(tmp_path_factory, clips):
+    """Files that open and can not be published."""
+    directory = tmp_path_factory.mktemp("broken")
+    (directory / "text.mp4").write_bytes(b"this is not a video at all" * 1000)
+    (directory / "empty.mp4").write_bytes(b"")
+    subprocess.run(
+        ["ffmpeg", "-y", "-i", clips["short"], "-c:v", "libx265", "-c:a", "copy"]
+        + ["-preset", "ultrafast", str(directory / "hevc.mp4")],
+        check=True,
+        capture_output=True,
+    )
+    kinds = ("text", "empty", "hevc", "missing")
+    return {kind: str(directory / f"{kind}.mp4") for kind in kinds}
+
+
+@pytest.mark.parametrize("kind", ["text", "empty", "hevc", "missing"])
+def test_a_bad_queue_item_is_skipped(server, play, clips, broken, kind):
+    ends = []
+    player = play(
+        clips["short"],
+        playlist=[broken[kind], clips["ts"]],
+        on_media_end=lambda player: ends.append(player.playlist.index),
+    )
+    assert wait_for(lambda: player.playlist.index == 1 and player.position > 0.5)
+    assert player.error is None
+    assert ends == [None, 0]  # A bot that counts on it hears of the skip.
+    assert len([line for line in player.lines if "skipping" in line]) == 1
+    assert len(server.sessions) == 1
+    times = [at for at, _ in video(server)]
+    assert times == sorted(times)
+
+
+def test_a_bad_first_source_gives_way_to_the_queue(server, play, clips, broken):
+    player = play(broken["text"], playlist=[clips["ts"]])
+    assert wait_for(lambda: player.position > 0.5)
+    assert player.error is None
+    assert len(server.sessions) == 1
+
+
+def test_a_closed_file_in_the_queue_is_skipped(server, play, clips):
+    handle = open(clips["ts"], "rb")
+    handle.close()
+    player = play(clips["short"], playlist=[handle, clips["ts"]])
+    assert wait_for(lambda: player.playlist.index == 1 and player.position > 0.5)
+    assert player.error is None
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_a_bad_last_item_keeps_the_picture(server, play, clips, broken, missing):
+    ends = []
+    player = play(
+        clips["short"],
+        playlist=["/no/such/file.mp4" if missing else broken["text"]],
+        on_media_end=lambda player: ends.append(1),
+    )
+    assert wait_for(lambda: len(ends) == 2)
+    sent = player.video_frames_sent
+    assert wait_for(lambda: player.video_frames_sent > sent + 3), "the stream is silent"
+
+    # And what comes later plays, on the same connection.
+    player.add(clips["ts"])
+    assert wait_for(lambda: player.playlist.index == 1 and player.position > 0.5)
+    assert player.error is None
+    assert len(server.sessions) == 1
+
+
+def test_a_cycle_of_bad_items_does_not_spin(server, play, clips, broken):
+    player = play(clips["short"], playlist=[broken["text"]], loop="all")
+    assert wait_for(lambda: any("skipping" in line for line in player.lines))
+    lines, sent = len(player.lines), player.video_frames_sent
+    time.sleep(1)
+    assert player.error is None
+    assert player.video_frames_sent > sent, "the stream is silent"
+    assert len(player.lines) - lines < 40
+
+
+@pytest.mark.parametrize("loop", [False, "all"])
+@pytest.mark.parametrize("missing", [False, True])
+def test_nothing_but_bad_media_ends_the_player(server, play, broken, loop, missing):
+    queue = ["/no/such/file.mp4"] * 2 if missing else [broken["text"], broken["empty"]]
+    player = play(broken["text"], playlist=queue, loop=loop)
+    assert wait_for(lambda: player.stopped)
+    assert player.error
+
+
+def test_a_pause_right_after_a_switch_keeps_sending(server, play, clips):
+    """The next media has no picture yet: the last one is held."""
+
+    class Slow(Live):
+        def read(self, size):
+            time.sleep(0.5)
+            return super().read(64)
+
+    player = play(clips["ts"])
+    assert wait_for(lambda: player.position > 0.5)
+    player.play_next(Slow(clips["ts"]))
+    player.next()
+    assert wait_for(lambda: player.playlist.index == 0)
+    player.pause()
+    time.sleep(0.7)
+    sent = player.video_frames_sent
+    assert wait_for(lambda: player.video_frames_sent > sent + 3, timeout=3)
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [{"refuse_publish": True}, {"refuse_connect": True}, {"hang_up_on": "publish"}],
+)
+def test_a_refused_key_is_reported_and_retried(clips, answer):
+    lines = []
+    with RtmpTestServer(**answer) as server:
+        player = tgrtmp.publish(
+            clips["ts"],
+            URL.format(server.port),
+            "key",
+            log=lines.append,
+            reconnect_delay=0.1,
+        )
+        try:
+            assert wait_for(lambda: player.refused is not None)
+            assert player.stats["refused"] == player.refused
+            assert player.error is None and not player.stopped
+            assert any("Is the stream key right" in line for line in lines)
+
+            for name in answer:  # The server comes round.
+                setattr(server, name, None)
+            assert wait_for(lambda: player.connected)
+            assert player.refused is None
+        finally:
+            player.stop()
+
+
+def test_a_lost_server_is_not_a_refusal(clips):
+    lines = []
+    with RtmpTestServer() as server:
+        port = server.port
+    player = tgrtmp.publish(clips["ts"], URL.format(port), "key", log=lines.append)
+    try:
+        assert wait_for(lambda: any("retrying" in line for line in lines))
+        assert player.refused is None
+    finally:
+        player.stop()
+
+
+@pytest.mark.parametrize("scheme", ["rtmp", "rtmps"])
+def test_stop_does_not_wait_for_a_silent_server(clips, scheme):
+    """It accepts the connection and never says a word."""
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        player = tgrtmp.publish(
+            clips["ts"], f"{scheme}://127.0.0.1:{listener.getsockname()[1]}/live", "key"
+        )
+        peer, _ = listener.accept()
+        with peer:
+            time.sleep(0.3)
+            started = time.monotonic()
+            player.stop()
+            assert time.monotonic() - started < 2
+            assert player.stopped
+
+
+@pytest.mark.parametrize("command", ["connect", "createStream", "publish"])
+def test_stop_does_not_wait_for_an_answer(clips, command):
+    with RtmpTestServer(ignore=command) as server:
+        player = tgrtmp.publish(clips["ts"], URL.format(server.port), "key")
+        assert wait_for(lambda: any(name == command for name, _ in server.commands))
+        started = time.monotonic()
+        player.stop()
+        assert time.monotonic() - started < 2
+        assert player.stopped
