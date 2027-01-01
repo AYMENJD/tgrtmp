@@ -173,13 +173,14 @@ void Client::Transaction::complete(std::vector<AmfValue> values) {
     cv.notify_all();
 }
 
-void Client::Transaction::fail(std::string message) {
+void Client::Transaction::refuse(std::string message) {
     {
         std::lock_guard<std::mutex> lock(mutex);
         if (done)
             return;
         done = true;
         is_error = true;
+        refused = true;
         error = std::move(message);
     }
     cv.notify_all();
@@ -283,8 +284,27 @@ void Client::close() {
 
 namespace {
 
+constexpr const char *kCancelled = "The connection attempt was given up";
+
+bool is_cancelled(const Client::Options &options) {
+    return options.cancelled && options.cancelled->load();
+}
+
+// wait_socket() that also ends, with false, when the attempt is cancelled.
+bool wait_connecting(socket_t fd, bool readable, Clock::time_point deadline,
+                     const Client::Options &options) {
+    while (!is_cancelled(options)) {
+        const int64_t left = ms_until(deadline);
+        if (left <= 0)
+            return false;
+        if (wait_socket(fd, readable, std::min(left, kPollTickMs)))
+            return true;
+    }
+    return false;
+}
+
 // Resolve + connect with a timeout; returns a non-blocking socket.
-socket_t connect_tcp(const std::string &host, uint16_t port, double timeout_s,
+socket_t connect_tcp(const std::string &host, uint16_t port, const Client::Options &options,
                      std::string &remote_ip) {
     addrinfo hints{};
     hints.ai_family = AF_UNSPEC;
@@ -320,9 +340,14 @@ socket_t connect_tcp(const std::string &host, uint16_t port, double timeout_s,
                 close_socket(fd);
                 continue;
             }
-            if (!wait_socket(fd, /*readable=*/false, static_cast<int64_t>(timeout_s * 1000))) {
+            if (!wait_connecting(fd, /*readable=*/false, deadline_in(options.connect_timeout_s),
+                                 options)) {
                 error = "Timed out connecting to the RTMP server";
                 close_socket(fd);
+                if (is_cancelled(options)) {
+                    error = kCancelled;
+                    break;
+                }
                 continue;
             }
             int socket_error = 0;
@@ -401,8 +426,7 @@ std::shared_ptr<Client> Client::publish(std::string_view url, std::string_view k
                       (explicit_port ? ":" + std::to_string(client->port_) : "") + "/" +
                       client->app_;
 
-    client->fd_ = connect_tcp(client->host_, client->port_, options.connect_timeout_s,
-                              client->remote_);
+    client->fd_ = connect_tcp(client->host_, client->port_, options, client->remote_);
     // The TLS and RTMP handshakes share one more connect timeout: a server
     // that accepts and then says nothing must not hang the caller.
     const auto deadline = deadline_in(options.connect_timeout_s);
@@ -471,15 +495,21 @@ std::shared_ptr<Client> Client::publish(std::string_view url, std::string_view k
 
         // The server answers publish with an onStatus.
         std::unique_lock<std::mutex> lock(client->publish_mutex_);
-        bool ok = client->publish_cv_.wait_for(
-            lock, std::chrono::duration<double>(options.command_timeout_s),
-            [&] { return client->publish_done_; });
-        if (!ok)
+        if (!client->wait_answer(client->publish_cv_, lock, [&] { return client->publish_done_; }))
             throw std::runtime_error("The RTMP server did not answer the publish command");
+        if (client->publish_refused_)
+            throw Refused(client->publish_error_);
         if (!client->publish_ok_)
             throw std::runtime_error(client->publish_error_);
-    } catch (...) {
+    } catch (const Refused &) {
         client->fail("");
+        throw;
+    } catch (const std::exception &) {
+        // A server that hangs up instead of an answer refuses as well.
+        const bool hung_up = client->hung_up_;
+        client->fail("");
+        if (hung_up)
+            throw Refused("The RTMP server closed the connection before it accepted the stream");
         throw;
     }
     return client;
@@ -495,8 +525,11 @@ void Client::tls_connect_(Clock::time_point deadline) {
         const int error = SSL_get_error(ssl, rc);
         if (error == SSL_ERROR_WANT_READ || error == SSL_ERROR_WANT_WRITE) {
             const int64_t left = ms_until(deadline);
-            if (left > 0 && wait_socket(fd_, error == SSL_ERROR_WANT_READ, left))
+            if (left > 0 &&
+                wait_connecting(fd_, error == SSL_ERROR_WANT_READ, deadline, options_))
                 continue;
+            if (cancelled())
+                throw std::runtime_error(kCancelled);
             throw std::runtime_error("Timed out in the TLS handshake with the RTMP server");
         }
         const long verdict = SSL_get_verify_result(ssl);
@@ -531,7 +564,13 @@ void Client::handshake_(Clock::time_point deadline) {
     response.reserve(3073);
     while (response.size() < 3073) {
         char buffer[65536];
-        const int got = read_wait(buffer, sizeof(buffer), deadline);
+        int got = kWantRead;
+        while (got == kWantRead && ms_until(deadline) > 0) {
+            if (cancelled())
+                throw std::runtime_error(kCancelled);
+            const auto step = Clock::now() + std::chrono::milliseconds(kPollTickMs);
+            got = read_wait(buffer, sizeof(buffer), std::min(deadline, step));
+        }
         if (got == kWantRead)
             throw std::runtime_error("Timed out in the handshake with the RTMP server");
         if (got <= 0)
@@ -694,15 +733,27 @@ Client::call(const std::string &name, std::vector<AmfValue> args, uint32_t strea
     return transaction;
 }
 
+template <typename Done>
+bool Client::wait_answer(std::condition_variable &cv, std::unique_lock<std::mutex> &lock,
+                         Done done) {
+    const auto deadline = deadline_in(options_.command_timeout_s);
+    while (!cv.wait_for(lock, std::chrono::milliseconds(kPollTickMs), done)) {
+        if (cancelled())
+            throw std::runtime_error(kCancelled);
+        if (ms_until(deadline) <= 0)
+            return false;
+    }
+    return true;
+}
+
 std::vector<AmfValue> Client::await(const std::shared_ptr<Transaction> &transaction) {
     std::unique_lock<std::mutex> lock(transaction->mutex);
-    bool done =
-        transaction->cv.wait_for(lock, std::chrono::duration<double>(options_.command_timeout_s),
-                                 [&] { return transaction->done; });
-    if (!done) {
+    if (!wait_answer(transaction->cv, lock, [&] { return transaction->done; })) {
         throw std::runtime_error("The RTMP server did not answer the " +
                                  std::to_string(transaction->id) + " command in time");
     }
+    if (transaction->refused)
+        throw Refused(transaction->error);
     if (transaction->is_error)
         throw std::runtime_error(transaction->error);
     return std::move(transaction->result);
@@ -724,6 +775,7 @@ void Client::run_reader() {
                 write_message(csid::CONTROL, msg::ACKNOWLEDGEMENT, 0, 0, ack);
             }
         }
+        hung_up_ = !closed_.load(std::memory_order_acquire);
         fail("The RTMP server closed the connection");
     } catch (const std::exception &e) {
         fail(e.what());
@@ -835,7 +887,7 @@ void Client::on_command(std::vector<AmfValue> &&values) {
             pending->complete(std::move(rest));
         } else {
             const AmfValue *info = values.size() > 3 ? &values[3] : nullptr;
-            pending->fail("The RTMP server refused the command: " + describe(info));
+            pending->refuse("The RTMP server refused the command: " + describe(info));
         }
         return;
     }
@@ -856,6 +908,7 @@ void Client::on_command(std::vector<AmfValue> &&values) {
                    *info->find("level")->as_string() == "error") {
             publish_done_ = true;
             publish_ok_ = false;
+            publish_refused_ = true;
             publish_error_ = "The RTMP server refused the stream: " + describe(info);
         }
         publish_cv_.notify_all();

@@ -415,6 +415,25 @@ NB_MODULE(_core, m) {
         "key. Raises RuntimeError if the server refuses the stream. A connection whose server "
         "accepts no data for `send_timeout` seconds is closed.");
 
+    nb::exception<Refused>(m, "RefusedError", PyExc_RuntimeError);
+
+    nb::class_<Connector>(m, "Connector",
+                          "A connect() that another thread can give up with cancel().")
+        .def(nb::init<>())
+        .def(
+            "connect",
+            [](Connector &self, std::string_view url, std::string_view key, bool verify_tls,
+               double connect_timeout, double command_timeout, double send_timeout) {
+                return self.connect(
+                    url, key,
+                    make_options(verify_tls, connect_timeout, command_timeout, send_timeout));
+            },
+            nb::arg("url"), nb::arg("key"), nb::arg("verify_tls") = true,
+            nb::arg("connect_timeout") = 15.0, nb::arg("command_timeout") = 10.0,
+            nb::arg("send_timeout") = 15.0, release_gil())
+        .def("cancel", &Connector::cancel,
+             "Give up the attempt, now or as soon as it starts.");
+
     nb::class_<FrameSink>(m, "FrameSink").doc() = "Receives the demuxed frames of a source.";
 
     nb::class_<Publisher, FrameSink> publisher(m, "Publisher", nb::type_slots(publisher_slots));
