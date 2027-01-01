@@ -70,8 +70,8 @@ testpaths = ["tests"]
 [tool.ruff]
 target-version = "py310"
 
-[tool.ruff.lint.per-file-ignores]
-"docs/hooks/*" = ["E501"]
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"] # Written out, a new ruff has other defaults
 
 [tool.ruff.format]
-exclude = ["docs/snippets/demo/*"] # The docs show these as they are
+exclude = ["docs/snippets/demo/*", "*.md"] # The docs show these as they are

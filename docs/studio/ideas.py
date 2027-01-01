@@ -328,9 +328,11 @@ IDEAS = {
         "The m is an old film camera with two reels, and what comes out of its lens is a paper plane.",
         lambda: word("m") + put("m", camera_mark()) + plane(690, -54, 84, "body", 14),
         "-10 -92 800 306",
-        lambda: fill("M196 44L238 22V94L196 72Z", "deep", 10)
-        + camera_mark()
-        + plane(300, 52, 96, "paper", 38),
+        lambda: (
+            fill("M196 44L238 22V94L196 72Z", "deep", 10)
+            + camera_mark()
+            + plane(300, 52, 96, "paper", 38)
+        ),
         "-10 -92 366 246",
     ),
     "clapper": (
@@ -360,8 +362,10 @@ IDEAS = {
     "cross": (
         "The crossbar",
         "A plane flies through the first t and becomes its crossbar. Small, quiet, and every letter stays easy to read.",
-        lambda: word("t", g=34, r=34, t2=34, m=34, p=34)
-        + f'<g class="l l0 own">{at(0, 0, cross_mark())}</g>',
+        lambda: (
+            word("t", g=34, r=34, t2=34, m=34, p=34)
+            + f'<g class="l l0 own">{at(0, 0, cross_mark())}</g>'
+        ),
         "-54 -58 874 272",
         cross_mark,
         "-62 -62 194 212",
@@ -379,16 +383,19 @@ IDEAS = {
         "The space between the g and the p is just right for the bar of a video player. The plane is its handle.",
         lambda: word() + seek_bar(244, 618, 180, 0.62, 74, 15),
         "-10 -58 796 276",
-        lambda: folded(0, -26, 168, "body", "deep")
-        + seek_bar(-88, 88, 84, 0.62, 58, 17),
+        lambda: (
+            folded(0, -26, 168, "body", "deep") + seek_bar(-88, 88, 84, 0.62, 58, 17)
+        ),
         "-108 -100 216 222",
     ),
     "signal": (
         "On the air",
         "The plane sends waves like a radio tower.",
-        lambda: word()
-        + at(668, -58, waves("acc", 11), -8, 0.62)
-        + plane(712, -64, 88, "body", 0),
+        lambda: (
+            word()
+            + at(668, -58, waves("acc", 11), -8, 0.62)
+            + plane(712, -64, 88, "body", 0)
+        ),
         "-10 -118 796 332",
         lambda: at(18, 58, waves("acc", 17), -42, 1) + plane(74, 8, 146, "body", 0),
         "-86 -78 256 256",
@@ -396,10 +403,12 @@ IDEAS = {
     "pipe": (
         "The pipe",
         "A stream goes through a pipe. The r is that pipe, and planes shoot out of it.",
-        lambda: word("r", t2=12, m=12, p=12)
-        + put("r", pipe_mark())
-        + trail("M258 -36V-52", "ink", 9)
-        + plane(272, -96, 82, "body", -12),
+        lambda: (
+            word("r", t2=12, m=12, p=12)
+            + put("r", pipe_mark())
+            + trail("M258 -36V-52", "ink", 9)
+            + plane(272, -96, 82, "body", -12)
+        ),
         "-10 -146 808 360",
         lambda: pipe_mark() + plane(26, -84, 128, "paper", -8),
         "-52 -146 176 292",
@@ -407,13 +416,17 @@ IDEAS = {
     "tow": (
         "The banner",
         "The planes above a beach, that pull a banner behind them. Here the banner is the name.",
-        lambda: f'<g class="flag">{fill(FLAG, "body", 10)}{word().replace("var(--ink)", "var(--face)")}</g>'
-        + line("M832 -66L914 8M832 210L914 8", 7, "ink", ROUND)
-        + plane(984, -10, 170, "ink", 38),
+        lambda: (
+            f'<g class="flag">{fill(FLAG, "body", 10)}{word().replace("var(--ink)", "var(--face)")}</g>'
+            + line("M832 -66L914 8M832 210L914 8", 7, "ink", ROUND)
+            + plane(984, -10, 170, "ink", 38)
+        ),
         "-92 -104 1176 346",
-        lambda: f'<g class="flag">{fill("M-92 -6C-60 -26-30 14 6 -8V74C-30 96-60 56-92 76L-76 35Z", "body", 8)}{at(-92, -24, eyes(36, 50, 32))}</g>'
-        + line("M8 -4L62 6M8 72L62 6", 7, "ink", ROUND)
-        + plane(96, -2, 108, "paper", 30),
+        lambda: (
+            f'<g class="flag">{fill("M-92 -6C-60 -26-30 14 6 -8V74C-30 96-60 56-92 76L-76 35Z", "body", 8)}{at(-92, -24, eyes(36, 50, 32))}</g>'
+            + line("M8 -4L62 6M8 72L62 6", 7, "ink", ROUND)
+            + plane(96, -2, 108, "paper", 30)
+        ),
         "-108 -66 268 200",
     ),
     "live": (
@@ -421,22 +434,28 @@ IDEAS = {
         "A picture with a ring and a LIVE badge below it. It says live in plain letters, but they are too small to read in small sizes.",
         lambda: word("p") + put("p", ghost()) + live_pill(596, -76, 1.0),
         "-10 -94 796 308",
-        lambda: '<circle cx="68" cy="68" r="100" fill="none" stroke="var(--acc)" stroke-width="12"/>'
-        + at(68, 74, at(-68, -86, ghost()), 0, 0.8)
-        + live_pill(-24, 138, 1.05),
+        lambda: (
+            '<circle cx="68" cy="68" r="100" fill="none" stroke="var(--acc)" stroke-width="12"/>'
+            + at(68, 74, at(-68, -86, ghost()), 0, 0.8)
+            + live_pill(-24, 138, 1.05)
+        ),
         "-46 -46 228 252",
     ),
     "kite": (
         "The kite",
         "The ghost lets the plane fly on a string, so the connection never breaks. The friendliest one, but the string is thin in small sizes.",
-        lambda: word("p")
-        + line("M652 42C640 -20 600 10 570 -40", 7, "ink", ROUND)
-        + put("p", ghost((-13, -9)))
-        + kite(548, -72, 128, 4, True),
+        lambda: (
+            word("p")
+            + line("M652 42C640 -20 600 10 570 -40", 7, "ink", ROUND)
+            + put("p", ghost((-13, -9)))
+            + kite(548, -72, 128, 4, True)
+        ),
         "-10 -136 796 350",
-        lambda: line("M118 110C176 96 150 40 168 -6", 7, "ink", ROUND)
-        + ghost((10, -9))
-        + kite(164, -42, 124),
+        lambda: (
+            line("M118 110C176 96 150 40 168 -6", 7, "ink", ROUND)
+            + ghost((10, -9))
+            + kite(164, -42, 124)
+        ),
         "-14 -98 250 316",
     ),
     "eyes": (
@@ -450,9 +469,11 @@ IDEAS = {
     "mast": (
         "The mast",
         "The first t is a radio mast that sends in every direction. The plane is what it sends.",
-        lambda: word("t", g=20, r=20, t2=20, m=20, p=20)
-        + put("t", mast())
-        + plane(196, -66, 92, "body", 4),
+        lambda: (
+            word("t", g=20, r=20, t2=20, m=20, p=20)
+            + put("t", mast())
+            + plane(196, -66, 92, "body", 4)
+        ),
         "-44 -108 840 322",
         lambda: mast() + plane(116, 8, 82, "paper", 0),
         "-36 -112 204 260",
@@ -460,64 +481,80 @@ IDEAS = {
     "window": (
         "The window seat",
         "The round part of the g is the window of a plane, and outside another plane flies by.",
-        lambda: word("g")
-        + put(
-            "g",
-            line("M119 0V144a43 43 0 0 1-43 43H22", 34)
-            + dot(68, 68, 68)
-            + dot(68, 68, 46, "sky")
-            + plane(66, 66, 66, "white"),
+        lambda: (
+            word("g")
+            + put(
+                "g",
+                line("M119 0V144a43 43 0 0 1-43 43H22", 34)
+                + dot(68, 68, 68)
+                + dot(68, 68, 46, "sky")
+                + plane(66, 66, 66, "white"),
+            )
         ),
         "-10 -58 796 272",
-        lambda: '<rect x="-14" y="-34" width="164" height="220" rx="76" fill="var(--body)"/>'
-        + window(10, -8, 116, 168, 0)
-        + at(68, 128, eyes(-20, 0, 40, "white")),
+        lambda: (
+            '<rect x="-14" y="-34" width="164" height="220" rx="76" fill="var(--body)"/>'
+            + window(10, -8, 116, 168, 0)
+            + at(68, 128, eyes(-20, 0, 40, "white"))
+        ),
         "-40 -44 216 240",
     ),
     "finder": (
         "The viewfinder",
         "What you see through a camera: four corners, a red dot, and the plane in the middle of the picture.",
-        lambda: corners(-62, -104, 878, 366, 62, 14)
-        + word()
-        + f'<g class="wave">{dot(-14, -66, 14, "acc")}</g>'
-        + plane(738, -48, 88, "body", 0),
+        lambda: (
+            corners(-62, -104, 878, 366, 62, 14)
+            + word()
+            + f'<g class="wave">{dot(-14, -66, 14, "acc")}</g>'
+            + plane(738, -48, 88, "body", 0)
+        ),
         "-76 -118 906 394",
-        lambda: corners(-100, -100, 200, 200, 48, 18)
-        + folded(0, 6, 136, "body", "deep")
-        + f'<g class="wave">{dot(-66, -66, 13, "acc")}</g>',
+        lambda: (
+            corners(-100, -100, 200, 200, 48, 18)
+            + folded(0, 6, 136, "body", "deep")
+            + f'<g class="wave">{dot(-66, -66, 13, "acc")}</g>'
+        ),
         "-114 -114 228 228",
     ),
     "cloud": (
         "Above the clouds",
         "The m is a cloud, and the plane has just come out of it. Soft and friendly.",
-        lambda: word("m", p=12)
-        + put("m", fill(CLOUD, "body") + eyes(81, 66, 40))
-        + folded(560, -68, 112, "paper", "shade", 0),
+        lambda: (
+            word("m", p=12)
+            + put("m", fill(CLOUD, "body") + eyes(81, 66, 40))
+            + folded(560, -68, 112, "paper", "shade", 0)
+        ),
         "-10 -118 808 332",
-        lambda: folded(140, -34, 138, "paper", "shade", 0)
-        + fill(CLOUD, "body")
-        + eyes(81, 66, 40),
+        lambda: (
+            folded(140, -34, 138, "paper", "shade", 0)
+            + fill(CLOUD, "body")
+            + eyes(81, 66, 40)
+        ),
         "-14 -88 246 234",
     ),
     "stunt": (
         "The stunt pilot",
         "The plane draws a loop above the name. In the banner the line behind it moves, like a stream that never stops.",
-        lambda: word()
-        + trail(
-            "M30 -78C160 -78 300 -44 392 -72C470 -96 460 -164 412 -160C366 -156 380 -84 470 -74C540 -66 600 -76 640 -84",
-            "body",
-            11,
-            "1 21",
-        )
-        + plane(706, -92, 104, "body", 22),
+        lambda: (
+            word()
+            + trail(
+                "M30 -78C160 -78 300 -44 392 -72C470 -96 460 -164 412 -160C366 -156 380 -84 470 -74C540 -66 600 -76 640 -84",
+                "body",
+                11,
+                "1 21",
+            )
+            + plane(706, -92, 104, "body", 22)
+        ),
         "-10 -176 796 390",
-        lambda: line(
-            "M-92 74C-20 84 62 62 44 6C30 -36-32 -26-26 18C-20 58 32 52 62 14",
-            17,
-            "ink",
-            ROUND,
-        )
-        + plane(92, -34, 118, "body", 2),
+        lambda: (
+            line(
+                "M-92 74C-20 84 62 62 44 6C30 -36-32 -26-26 18C-20 58 32 52 62 14",
+                17,
+                "ink",
+                ROUND,
+            )
+            + plane(92, -34, 118, "body", 2)
+        ),
         "-112 -100 272 206",
     ),
 }
