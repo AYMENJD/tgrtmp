@@ -10,6 +10,7 @@ import textwrap
 import threading
 import time
 from http.client import IncompleteRead
+from pathlib import Path
 
 import pytest
 
@@ -311,7 +312,8 @@ def isolated(body, timeout):
     )
     try:
         run = subprocess.run(
-            [sys.executable, "-P", "-c", code],
+            [sys.executable, "-c", code],
+            cwd=Path(__file__).parent,  # Away from the sources, which have no _core.
             capture_output=True,
             text=True,
             timeout=timeout,
