@@ -1,45 +1,54 @@
 name: Build and deploy docs
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - docs/**
-    tags:
-      - "v*"
+  workflow_call:
   workflow_dispatch:
 
 jobs:
   docs:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 10
     permissions:
       contents: read
       deployments: write
     steps:
       - uses: actions/checkout@v6
-        with:
-          fetch-depth: 1
 
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
           python-version: "3.13"
 
-      - name: Install docs extra
+      - name: Install docs tools
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e ".[docs]"
+          python -m pip install --group docs
+
+      - name: Choose the site
+        id: site
+        run: |
+          # The live docs stay on the version that pip installs, betas have their own site.
+          version=$(python -c 'import runpy; print(runpy.run_path("tgrtmp/_version.py")["__version__"])')
+          branch="$GITHUB_REF_NAME"
+
+          if [[ "$GITHUB_REF_TYPE" == tag || "$branch" == main ]]; then
+            if [[ "$version" =~ [a-z] ]]; then
+              branch=beta
+              echo "SITE_URL=https://beta.tgrtmp.pages.dev/" >> "$GITHUB_ENV"
+            else
+              branch=main
+            fi
+          fi
+
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
 
       - name: Build
-        env:
-          DISABLE_MKDOCS_2_WARNING: "true"
-        run: properdocs build --strict
+        run: properdocs build --strict -f docs/properdocs.yml
 
       - name: Deploy to Cloudflare Pages
         uses: cloudflare/wrangler-action@v4
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: pages deploy site --project-name=tgrtmp
+          command: pages deploy docs/site --project-name=tgrtmp --branch=${{ steps.site.outputs.branch }}
           gitHubToken: ${{ secrets.GITHUB_TOKEN }}

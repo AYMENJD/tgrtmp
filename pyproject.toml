@@ -21,7 +21,6 @@ keywords = [
     "nanobind",
     "cpp",
     "high-performance",
-    "prebuilt-binaries",
     "linux",
     "windows",
     "macos",
@@ -49,15 +48,9 @@ Source = "https://github.com/AYMENJD/tgrtmp"
 Tracker = "https://github.com/AYMENJD/tgrtmp/issues"
 Documentation = "https://tgrtmp.pages.dev"
 
-[project.optional-dependencies]
-docs = [
-    "properdocs>=1.6.7",
-    "mkdocs-material",
-    "mkdocs-autorefs",
-    "mkdocs-gen-files",
-    "mkdocs-literate-nav",
-]
+[dependency-groups]
 test = ["pytest", "pytest-xdist"]
+docs = ["properdocs>=1.6.7", "pygments", "pymdown-extensions"]
 
 [tool.scikit-build]
 wheel.packages = ["tgrtmp"]
@@ -73,3 +66,12 @@ CMAKE_BUILD_TYPE = "Release"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py310"
+
+[tool.ruff.lint.per-file-ignores]
+"docs/hooks/*" = ["E501"]
+
+[tool.ruff.format]
+exclude = ["docs/snippets/demo/*"] # The docs show these as they are
