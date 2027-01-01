@@ -48,36 +48,33 @@ def dashboard():
     )
 
 
-def toggle(predicate, on, off):
-    (off if predicate() else on)()
+try:
+    import termios
+    import tty
+except ImportError:  # Windows
+    termios = None
 
+terminal = None  # Its settings, to put them back at the end
 
 try:
-    tty = tty_open = None
-
-    try:
-        import termios
-
-        import tty as tty_mod
-
-        tty_mod.setcbreak(sys.stdin.fileno())
-        tty = tty_mod
-        tty_open = termios
-    except (ImportError, termios.error, OSError):
+    if termios is not None and sys.stdin.isatty():
+        terminal = termios.tcgetattr(sys.stdin)
+        tty.setcbreak(sys.stdin)
+    else:
         print(f"(not a terminal; playing headless; keys are: {KEYS})")
 
     while not player.stopped:
-        if tty is not None:
+        if terminal is not None:
             ready, _, _ = select.select([sys.stdin], [], [], 1.0)
 
             if ready:
                 key = sys.stdin.read(1)
 
                 if key == " ":
-                    toggle(player.paused, player.play, player.pause)
+                    (player.play if player.paused else player.pause)()
 
                 elif key == "m":
-                    toggle(player.muted, player.unmute, player.mute)
+                    (player.unmute if player.muted else player.mute)()
 
                 elif key == "i":
                     print()
@@ -95,12 +92,8 @@ except KeyboardInterrupt:
     pass
 
 finally:
-    if tty_open is not None:
-        tty_open.tcsetattr(
-            sys.stdin.fileno(),
-            tty_open.TCSADRAIN,
-            tty_open.tcgetattr(sys.stdin.fileno()),
-        )
+    if terminal is not None:
+        termios.tcsetattr(sys.stdin, termios.TCSADRAIN, terminal)
 
     player.stop()
 

@@ -1,0 +1,12 @@
+/getting-started/live-sources/* /guides/live-sources/ 301
+/examples/* /guides/recipes/ 301
+/reference/SUMMARY/* /reference/ 301
+/reference/entries/tgrtmp.Client/* /reference/low-level/#client 301
+/reference/entries/tgrtmp.Player/* /reference/player/ 301
+/reference/entries/tgrtmp.Publisher/* /reference/low-level/#publisher 301
+/reference/entries/tgrtmp.Source/* /reference/low-level/#source 301
+/reference/entries/tgrtmp.SourceError/* /reference/publish/#sourceerror 301
+/reference/entries/tgrtmp.connect/* /reference/low-level/#connect 301
+/reference/entries/tgrtmp.publish/* /reference/publish/#publish 301
+/reference/entries/tgrtmp.stream/* /reference/publish/#stream 301
+/reference/entries/* /reference/ 301

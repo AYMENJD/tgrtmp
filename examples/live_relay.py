@@ -1,12 +1,10 @@
 """Relay a live byte stream (any .read(n) handle that only grows) to Telegram.
 
-A live source cannot be paused from the outside (it keeps producing), so
-this example opts into a rolling window (--buffer-mb): while you are paused
-(or lagging), the window holds your point while the live edge keeps filling
-it. The window holds roughly buffer_size / bitrate seconds; a pause that
-outlives it resumes from the oldest buffered data. The library itself
-defaults to no buffering: pause freezes the picture and resume jumps to the
-live edge.
+The source is read all the time into a rolling window (--buffer-mb), also
+while the player is paused or the connection is down. The window holds
+roughly buffer_size / bitrate seconds; a pause that outlives it goes on from
+the oldest bytes it still has. Without a window the source is only read
+while the player plays.
 
     python live_relay.py http://example.org/live.ts --key YOUR_KEY
 """
@@ -22,7 +20,7 @@ def on_connection(player, connected):
     if connected:
         print("\n=== live ===")
     else:
-        print(f"\n=== dropped: {player.error} ===")
+        print("\n=== disconnected ===")
 
 
 parser = argparse.ArgumentParser(

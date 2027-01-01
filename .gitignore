@@ -166,8 +166,9 @@ venv.bak/
 # Rope project settings
 .ropeproject
 
-# mkdocs/Zensical documentation
+# properdocs documentation
 /site
+/docs/site
 
 # mypy
 .mypy_cache/

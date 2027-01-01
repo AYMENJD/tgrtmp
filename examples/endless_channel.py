@@ -15,7 +15,7 @@ def on_connection(player, connected):
     if connected:
         print("\n=== live ===")
     else:
-        print(f"\n=== dropped: {player.error} ===")
+        print("\n=== disconnected ===")
 
 
 parser = argparse.ArgumentParser(

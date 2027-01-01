@@ -1,0 +1,92 @@
+site_name: tgrtmp
+site_url: !ENV [SITE_URL, https://tgrtmp.pages.dev/]
+site_description: The documentation of tgrtmp, a Python library that publishes video files and live sources to Telegram livestreams.
+site_author: AYMEN
+repo_url: https://github.com/AYMENJD/tgrtmp
+edit_uri: ""
+
+extra:
+  home_title: tgrtmp - Publish video to Telegram livestreams from Python
+  tagline: Publish video to Telegram livestreams, from Python.
+
+docs_dir: pages
+
+theme:
+  name: null
+  custom_dir: theme
+  static_templates:
+    - 404.html
+
+hooks:
+  - hooks/home.py
+  - hooks/reference.py
+  - hooks/search.py
+  - hooks/social.py
+
+watch:
+  - hooks
+  - theme
+  - ../tgrtmp
+  - snippets
+
+plugins: []
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: "#"
+      permalink_title: Link to this section
+  - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.details
+  - pymdownx.highlight
+  - pymdownx.inlinehilite
+
+validation:
+  nav:
+    omitted_files: warn
+    not_found: warn
+  links:
+    not_found: warn
+    anchors: warn
+    absolute_links: relative_to_docs
+    unrecognized_links: warn
+
+nav:
+  - Home: index.md
+  - Getting started:
+      - Installation: getting-started/installation.md
+      - Quickstart: getting-started/quickstart.md
+      - How it works: getting-started/how-it-works.md
+  - Guides:
+      - Overview: guides/index.md
+      - Control:
+          - Player: guides/player.md
+          - Playlists: guides/playlists.md
+          - Looping: guides/looping.md
+      - What to stream:
+          - Files: guides/files.md
+          - Live sources: guides/live-sources.md
+          - Live window: guides/live-window.md
+          - Untrusted files: guides/untrusted-files.md
+      - Run it:
+          - Reconnecting: guides/reconnecting.md
+          - Monitoring: guides/monitoring.md
+          - Performance: guides/performance.md
+          - Errors: guides/errors.md
+      - More:
+          - Scripts: guides/stream.md
+          - Low level: guides/low-level.md
+          - Recipes: guides/recipes.md
+  - API reference:
+      - Overview: reference/index.md
+      - Publish: reference/publish.md
+      - Player: reference/player.md
+      - Low level: reference/low-level.md
+
+not_in_nav: |
+  /brand.md

@@ -12,6 +12,7 @@ the queue editable while live. Type commands while it runs:
 """
 
 import argparse
+import sys
 import threading
 import time
 
@@ -58,8 +59,8 @@ def main():
     )
 
     def commands():
-        while True:
-            line = input().split(maxsplit=1)
+        for line in sys.stdin:
+            line = line.split(maxsplit=1)
 
             if not line:
                 continue
@@ -81,6 +82,7 @@ def main():
             elif word == "i":
                 now_playing(player)
             elif word == "q":
+                player.stop()
                 return
 
     threading.Thread(target=commands, daemon=True).start()

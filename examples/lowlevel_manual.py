@@ -11,7 +11,7 @@ stream() does, written out, for when you want the loop yourself.
 import argparse
 
 import tgrtmp
-from tgrtmp._core import Publisher, Source, connect
+from tgrtmp import Publisher, Source, connect
 
 parser = argparse.ArgumentParser(description="Publish a file over the low-level API.")
 parser.add_argument("source", help="media file: MPEG-TS, MP4 or MKV")
@@ -37,21 +37,21 @@ try:
         while chunk := media.read(65536):
             source.feed(chunk)
 
+            if client.is_closed:  # feed() does not tell
+                raise ConnectionError(client.error)
+
     source.finish()
 
-except RuntimeError as error:
-    # A broken container is permanent; a closed client is a network drop.
-    if client.is_closed:
-        raise ConnectionError(str(error)) from error
+    # Wait until the queued frames are on their way: detach() drops them.
+    publisher.drain(60.0)
 
+except RuntimeError as error:
+    # The container is broken or has other codecs.
     raise tgrtmp.SourceError(str(error)) from error
 
 finally:
     publisher.detach()
     client.close()
-
-# Let the pacer flush everything it still holds, then read the totals.
-publisher.drain(60.0)
 
 print(f"sent {publisher.frames_sent} frames, {publisher.bytes_sent} bytes")
 print(f"dropped {publisher.frames_dropped}, warnings: {publisher.warnings}")
